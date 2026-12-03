@@ -704,13 +704,17 @@ pub(crate) fn dcalc_edge_sim(graph: &Graph<'_>, e: usize) -> (SimSense, bool) {
 /// from, then per edge `searchThru` and its from vertex searched from). `None` when no arc is seen
 /// (the caller then falls back to the liberty port's `driveResistance`).
 ///
+/// ⛔ The arcs are the LINK cell's (`edge->timingArcSet()->arcs()`, no `sceneArc`): a repair at a
+/// violation's corner still reads the drive of the library the design was linked to. `link` is
+/// those libraries ([`Graph::link_arc_set`]), not the scene's.
+///
 /// `EvalPred` as this timer has it (one mode; `set_disable_timing` is refused at load): nothing
 /// from or to a constant pin; no timing check; no edge whose `when` the constants disable or whose
 /// sense they make none; no register preset / clear edge (`preset_clr_arcs_enabled` off by
 /// default); no bidirect instance path (off by default); no loop-breaking edge
 /// (`dynamic_loop_breaking` off by default). A latch D -> Q edge is searched (open), as the
 /// arrival search here takes it.
-pub fn eval_drive_resistance(graph: &Graph<'_>, v: usize) -> Option<f32> {
+pub fn eval_drive_resistance(graph: &Graph<'_>, link: &[crate::liberty::Library], v: usize) -> Option<f32> {
     if graph.is_constant(v) {
         return None;
     }
@@ -721,7 +725,7 @@ pub fn eval_drive_resistance(graph: &Graph<'_>, v: usize) -> Option<f32> {
         if graph.is_check(e) || graph.is_constant(ed.from) || graph.bidirect_inst_paths.contains(&e) || graph.is_disabled_loop(e) {
             continue;
         }
-        let arc_set = graph.arc_set(e, set);
+        let Some(arc_set) = graph.link_arc_set(link, e, set) else { continue };
         if arc_set.role == Role::RegSetClr {
             continue;
         }
@@ -2839,9 +2843,40 @@ mod tests {
         let q = (0..g.vertices.len()).find(|&x| g.vname(x) == "f1/Q").unwrap();
         let (clk_q, clear) = ((3.0 * 1e-9f32) / (2.0 * 1e-12f32), (7.0 * 1e-9f32) / (2.0 * 1e-12f32));
         assert_eq!(libs[0].cells["dffr"].drive_resistance("Q"), clear, "the port's: every arc");
-        assert_eq!(eval_drive_resistance(&g, q), Some(clk_q), "the searched arcs: not the clear arc");
+        assert_eq!(eval_drive_resistance(&g, &libs, q), Some(clk_q), "the searched arcs: not the clear arc");
         g.sdc.constants.insert("f1/CLK".into(), false);
-        assert_eq!(eval_drive_resistance(&g, q), None, "CLK constant: nothing searched");
+        assert_eq!(eval_drive_resistance(&g, &libs, q), None, "CLK constant: nothing searched");
+    }
+
+    /// Rule (`Resizer::driveResistance`: `edge->timingArcSet()->arcs()`, the graph's own arcs and
+    /// no `sceneArc`): the drive is the LINK library's at every scene. On the fast scene's graph
+    /// it is still the slow (linked) library's 3 ns / 2 pF, not the fast one's 1 ns / 2 pF.
+    #[test]
+    fn drive_resistance_is_the_link_librarys_at_every_scene() {
+        let lib = |d: u32| {
+            let text = format!(r#"library (l) {{ time_unit : "1ns" ; capacitive_load_unit (1, pf) ;
+            lu_table_template (t) {{ variable_1 : input_net_transition ; variable_2 : total_output_net_capacitance ;
+              index_1 ("0, 1") ; index_2 ("0, 2") ; }}
+            cell (buf) {{
+              pin (A) {{ direction : input ; }}
+              pin (Y) {{ direction : output ; function : "A" ;
+                timing () {{ related_pin : "A" ; timing_sense : positive_unate ;
+                  rise_transition (t) {{ values ("0, {d}", "5, 9") ; }} fall_transition (t) {{ values ("0, {d}", "5, 9") ; }} }} }} }} }}"#);
+            vec![Library::read(&crate::liberty_parse::parse(&text).unwrap()).unwrap()]
+        };
+        let (slow, fast) = (lib(3), lib(1));
+        let i = |p: &str| Conn::Inst(0, p.into());
+        let netlist = Netlist {
+            insts: vec![crate::netlist::inst("b1", "buf")],
+            ports: vec![("a".into(), PortDir::Input), ("y".into(), PortDir::Output)],
+            nets: vec![Net { name: "a".into(), pins: vec![i("A"), Conn::Port(0)] }.into(), Net { name: "y".into(), pins: vec![i("Y"), Conn::Port(1)] }.into()],
+        };
+        let Ok(gs) = crate::scenes::scene_views(Graph::build(&slow, &netlist).unwrap(), 0, &[&slow, &fast]) else { panic!("the scenes share the graph") };
+        let y = (0..gs[0].vertices.len()).find(|&x| gs[0].vname(x) == "b1/Y").unwrap();
+        assert_eq!(fast[0].cells["buf"].drive_resistance("Y"), (1.0 * 1e-9f32) / (2.0 * 1e-12f32), "the scenes differ");
+        for g in &gs {
+            assert_eq!(eval_drive_resistance(g, &slow, y), Some((3.0 * 1e-9f32) / (2.0 * 1e-12f32)));
+        }
     }
     use crate::netlist::{Conn, Net, Netlist, PortDir};
     use crate::sdc::{Clock, PortDelay};

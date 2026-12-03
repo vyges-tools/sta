@@ -1231,6 +1231,20 @@ impl<'a> Graph<'a> {
         &cell(self.libs, lib, name).arc_sets[self.scene_set(lib, name, set)]
     }
 
+    /// The arc set the reference's one graph holds for gate edge `e`: the LINK cell's, whichever
+    /// scene this graph is of (`Edge::timingArcSet`; a scene's own arcs are reached from it by
+    /// `TimingArc::sceneArc`). `link` is the link libraries, in their read order: a cell is the
+    /// first library's that has it. [`Graph::arc_set`] is the scene's.
+    pub fn link_arc_set<'l>(&self, link: &'l [Library], e: usize, set: usize) -> Option<&'l crate::liberty::ArcSet> {
+        let (from, to) = (&self.vertices[self.edges[e].from], &self.vertices[self.edges[e].to]);
+        let stale = match (&from.conn, &to.conn) {
+            (Conn::Inst(fi, _), Conn::Inst(ti, _)) if fi == ti && from.is_driver && !self.stale_out_arcs.is_empty() => self.stale_out_arcs.get(&self.netlist.insts[*ti].0),
+            _ => None,
+        };
+        let name = stale.map(|(_, name)| name.as_str()).or(to.cell.as_deref())?;
+        link.iter().find_map(|l| l.cells.get(name))?.arc_sets.get(set)
+    }
+
     /// The index in THIS graph's cell `name` (library `lib`) of the arc set an edge carries as
     /// `set`: the same index, but in a scene view whose cell lists its sets in another order than
     /// the link cell (`LibertyLibrary::makeSceneMap`, [`crate::scenes`]).
