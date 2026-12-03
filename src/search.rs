@@ -220,6 +220,18 @@ pub struct Search<'g, 'a> {
     /// active value is 1 (AND-like) or 0 (OR-like) — when the clock pin reaches a register clock
     /// pin (`hasDownstreamClkPin`).
     gated: HashMap<usize, (usize, bool)>,
+    /// When this search's paths ARE the timer's state ([`crate::incr::IncTimer::hold_paths`]): for
+    /// each vertex, the timer's last generation when its paths were stored ([`NO_PATHS`]: none
+    /// were). Empty: the timer keeps the paths by name.
+    pub(crate) stored_at: Vec<u64>,
+}
+
+/// [`Search::stored_at`] of a vertex that never had its paths stored.
+pub(crate) const NO_PATHS: u64 = u64::MAX;
+
+/// Is `q`, a path's link to its fanin from vertex `v`, still an edge of the graph?
+pub(crate) fn prev_stands(graph: &Graph<'_>, v: usize, q: &Prev) -> bool {
+    graph.edges.get(q.edge).is_some_and(|e| !matches!(e.kind, EdgeKind::Free) && e.to == v && e.from == q.vertex)
 }
 
 /// `ClkNetwork`: from every clock's source, over wires and combinational arcs, never into another
@@ -687,42 +699,59 @@ pub struct HeldSearch {
     clk_network: Vec<bool>,
     clock_leaf: Vec<bool>,
     gated: HashMap<usize, (usize, bool)>,
+    pub(crate) stored_at: Vec<u64>,
 }
 
 impl HeldSearch {
-    /// The search again over its graph, as `edited` ([`Graph::take_edited`]) left it, and with the
-    /// constraints it was made with: the paths of the vertices edited are empty (the timer gives them
-    /// back, [`crate::incr::IncTimer::import_paths_of`]), everything else stands. `Err`: what was
-    /// edited is more than plain combinational cells off the clock network, so the search is made
-    /// again ([`Search::in_graph_order`]).
-    pub fn resume<'g, 'a>(self, graph: &'g Graph<'a>, sdc: &'g Sdc, edited: &crate::graph::Edited) -> Result<Search<'g, 'a>, &'static str> {
-        let HeldSearch { mut paths, mut vertex_id, input_delay, output_delay, mut is_reg_clk, mut internal_from, mut internal_from_break, mut internal_to, mut internal_to_break, first_to, mut sim, latch_en, mut latch_data, mut clk_network, mut clock_leaf, gated } = self;
-        let before = paths.len();
+    /// Each vertex's paths as they stand, by id.
+    pub(crate) fn paths(&self) -> &[Vec<Path>] {
+        &self.paths
+    }
+
+    /// Why the search cannot stand over the graph as `edited` left it.
+    fn cannot_resume(&self, graph: &Graph<'_>, sdc: &Sdc, edited: &crate::graph::Edited) -> Option<&'static str> {
+        let before = self.paths.len();
         if edited.swapped {
-            return Err("a cell swapped");
+            return Some("a cell swapped");
         }
         if !edited.vertices.is_empty() && sdc.path_delays.iter().any(|pd| pd.is_path_delay()) {
-            return Err("path delays");
+            return Some("path delays");
         }
         // an edge into or out of the clock network moves it
-        if edited.vertices.iter().any(|&v| v < before && clk_network[v]) {
-            return Err("a clock pin edited");
+        if edited.vertices.iter().any(|&v| v < before && self.clk_network[v]) {
+            return Some("a clock pin edited");
         }
         let gate_edges = |v: usize| graph.in_edges[v].iter().chain(graph.out_edges[v].iter()).filter_map(|&e| matches!(graph.edges[e].kind, EdgeKind::Gate { .. }).then_some(e));
         for &v in &edited.remade {
-            if v < before && (is_reg_clk[v] || latch_data[v] || clock_leaf[v] || gated.contains_key(&v)) {
-                return Err("a register, latch, clock source or clock gate deleted");
+            if v < before && (self.is_reg_clk[v] || self.latch_data[v] || self.clock_leaf[v] || self.gated.contains_key(&v)) {
+                return Some("a register, latch, clock source or clock gate deleted");
             }
             if graph.is_free_vertex(v) {
                 continue;
             }
             if gate_edges(v).any(|e| !matches!(graph.edges[e].kind, EdgeKind::Gate { set } if graph.arc_set(e, set).role == Role::Combinational)) {
-                return Err("a cell with more than combinational arcs made");
+                return Some("a cell with more than combinational arcs made");
             }
             if graph.is_constant(v) || sdc.clocks.iter().any(|c| !c.source.is_empty() && graph.vname_is(v, &c.source)) {
-                return Err("a constant or clock source made");
+                return Some("a constant or clock source made");
             }
         }
+        None
+    }
+
+    /// The search again over its graph, as `edited` ([`Graph::take_edited`]) left it, and with the
+    /// constraints it was made with. A search that holds the timer's paths keeps those of every
+    /// vertex but the ones deleted or made; one that does not has the edited vertices' empty (the
+    /// timer gives them back). Either way [`crate::incr::IncTimer::import_paths_of`] follows.
+    /// `Err`: what was edited is more than plain combinational cells off the clock network, so the
+    /// search is made again ([`Search::in_graph_order`]); this one is handed back as it was, for
+    /// the timer to read its paths ([`crate::incr::IncTimer::release_paths`]).
+    pub fn resume<'g, 'a>(self, graph: &'g Graph<'a>, sdc: &'g Sdc, edited: &crate::graph::Edited) -> Result<Search<'g, 'a>, (Box<HeldSearch>, &'static str)> {
+        if let Some(why) = self.cannot_resume(graph, sdc, edited) {
+            return Err((Box::new(self), why));
+        }
+        let HeldSearch { mut paths, mut vertex_id, input_delay, output_delay, mut is_reg_clk, mut internal_from, mut internal_from_break, mut internal_to, mut internal_to_break, first_to, mut sim, latch_en, mut latch_data, mut clk_network, mut clock_leaf, gated, mut stored_at } = self;
+        let before = paths.len();
         let (n, e) = (graph.vertices.len(), graph.edges.len());
         paths.resize(n, Vec::new());
         vertex_id.extend(before..n);
@@ -731,8 +760,22 @@ impl HeldSearch {
         }
         sim.disabled_cond.resize(e, false);
         sim.sense.resize(e, SimSense::Unknown);
+        let holds_paths = !stored_at.is_empty();
+        if holds_paths {
+            stored_at.resize(n, NO_PATHS);
+        }
         for &v in &edited.vertices {
-            paths[v].clear();
+            if !holds_paths {
+                paths[v].clear();
+            } else if edited.remade.contains(&v) {
+                // the id's next vertex is another pin
+                paths[v].clear();
+                stored_at[v] = NO_PATHS;
+            } else {
+                for p in paths[v].iter_mut() {
+                    p.prev = p.prev.filter(|q| prev_stands(graph, v, q));
+                }
+            }
             // an edge id made again: no instance made has a constant pin, and a wire has no sense
             if edited.remade.contains(&v) {
                 for &e in graph.in_edges[v].iter().chain(graph.out_edges[v].iter()) {
@@ -745,15 +788,15 @@ impl HeldSearch {
                 sim.sense[e] = SimSense::Unknown;
             }
         }
-        Ok(Search { graph, sdc, paths, vertex_id, input_delay, output_delay, is_reg_clk, internal_from, internal_from_break, internal_to, internal_to_break, first_to, sim, latch_en, latch_data, clk_network, clock_leaf, clks_only: false, gated })
+        Ok(Search { graph, sdc, paths, vertex_id, input_delay, output_delay, is_reg_clk, internal_from, internal_from_break, internal_to, internal_to_break, first_to, sim, latch_en, latch_data, clk_network, clock_leaf, clks_only: false, gated, stored_at })
     }
 }
 
 impl<'g, 'a> Search<'g, 'a> {
     /// The search's state with its graph let go ([`HeldSearch`]).
     pub fn hold(self) -> HeldSearch {
-        let Search { graph: _, sdc: _, paths, vertex_id, input_delay, output_delay, is_reg_clk, internal_from, internal_from_break, internal_to, internal_to_break, first_to, sim, latch_en, latch_data, clk_network, clock_leaf, clks_only: _, gated } = self;
-        HeldSearch { paths, vertex_id, input_delay, output_delay, is_reg_clk, internal_from, internal_from_break, internal_to, internal_to_break, first_to, sim, latch_en, latch_data, clk_network, clock_leaf, gated }
+        let Search { graph: _, sdc: _, paths, vertex_id, input_delay, output_delay, is_reg_clk, internal_from, internal_from_break, internal_to, internal_to_break, first_to, sim, latch_en, latch_data, clk_network, clock_leaf, clks_only: _, gated, stored_at } = self;
+        HeldSearch { paths, vertex_id, input_delay, output_delay, is_reg_clk, internal_from, internal_from_break, internal_to, internal_to_break, first_to, sim, latch_en, latch_data, clk_network, clock_leaf, gated, stored_at }
     }
 
     /// How this search differs from `fresh`, made over the same design and given the same stored
@@ -840,7 +883,7 @@ impl<'g, 'a> Search<'g, 'a> {
         let (latch_en, latch_data) = latch_enables(graph);
         let clk_network = clock_network(graph, sdc);
         let clock_leaf = (0..graph.vertices.len()).map(|v| { let name = graph.vname(v); sdc.clocks.iter().any(|c| !c.source.is_empty() && name == c.source) }).collect();
-        let mut search = Search { graph, sdc, paths: vec![Vec::new(); n], vertex_id, input_delay, output_delay, is_reg_clk, internal_from, internal_from_break, internal_to, internal_to_break, sim, latch_en, latch_data, clk_network, clock_leaf, clks_only: false, gated: HashMap::new(), first_to: sdc.first_to() };
+        let mut search = Search { graph, sdc, paths: vec![Vec::new(); n], vertex_id, input_delay, output_delay, is_reg_clk, internal_from, internal_from_break, internal_to, internal_to_break, sim, latch_en, latch_data, clk_network, clock_leaf, clks_only: false, gated: HashMap::new(), first_to: sdc.first_to(), stored_at: Vec::new() };
         search.gated = search.gated_clk_enables();
         search
     }

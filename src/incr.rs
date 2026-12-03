@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::graph::{EdgeKind, Graph, NetParasitics};
 use crate::liberty::Role;
 use crate::sdc::States;
-use crate::search::{CrprPath, Path, Prev, Search, Tag};
+use crate::search::{prev_stands, CrprPath, HeldSearch, Path, Prev, Search, Tag, NO_PATHS};
 
 /// A gate edge by its ends and its arc set (cell, set index); a wire edge by its ends.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -205,7 +205,18 @@ pub struct IncTimer {
     /// maps (`slews`, `delays`, `written`) are then empty and not written; only that graph is
     /// imported (a no-op), until [`IncTimer::release`] puts the values back in the maps.
     held_by: Option<u64>,
+    /// The search HOLDS this timer's paths ([`IncTimer::hold_paths`]): `paths` is then empty and not
+    /// written, and an edit that takes a path's link to its fanin names its vertex in `cleared`.
+    paths_held: bool,
+    /// With `paths_held`: `paths` is kept beside, as without it, and every verdict is made from both
+    /// (a check).
+    paths_beside: bool,
+    /// The vertices whose paths lost their prev paths since the search was last resumed.
+    cleared: BTreeSet<String>,
 }
+
+/// The generation a stored link is given when what it named has been remade since: no object's.
+const REMADE: u64 = u64::MAX;
 
 /// One value-side effect of an edit event on a scene timer, as the leader made it
 /// ([`apply_event_scenes`]): what a follower repeats on its own state.
@@ -434,7 +445,8 @@ impl IncTimer {
     /// them: for a check, which must not move them.
     pub fn copied_out(&self, g: &Graph<'_>) -> IncTimer {
         assert!(self.held_by.is_none() || self.holds(g), "copied_out: the timer's values are held by another graph");
-        let mut t = IncTimer { held_by: None, ..self.clone() };
+        assert!(!self.paths_held || self.paths_beside, "copied_out: the timer's paths are held by a search");
+        let mut t = IncTimer { held_by: None, paths_held: false, paths_beside: false, cleared: BTreeSet::new(), ..self.clone() };
         t.export(g);
         t
     }
@@ -788,6 +800,11 @@ impl IncTimer {
     /// The stored paths into a search over a freshly built graph (a prev whose vertex or edge is
     /// gone is dropped).
     pub fn import_paths(&self, search: &mut Search<'_, '_>) {
+        assert!(!self.paths_held || self.paths_beside, "import_paths: the timer's paths are held by a search (release them first)");
+        // the first pass of a timer: no path to place, so no edge to find
+        if self.paths.is_empty() {
+            return;
+        }
         let g = search.graph;
         let index = g.pin_index();
         let edges: HashMap<EdgeKey, usize> = (0..g.edges.len()).filter(|&e| !g.is_free_edge(e)).map(|e| (Self::edge_key(g, e), e)).collect();
@@ -805,10 +822,21 @@ impl IncTimer {
     }
 
     /// [`IncTimer::import_paths`] for the vertices `vs` alone: a search held while its graph was
-    /// edited ([`crate::search::HeldSearch`]) has every other vertex's already.
-    pub fn import_paths_of(&self, search: &mut Search<'_, '_>, vs: impl IntoIterator<Item = usize>) {
+    /// edited ([`crate::search::HeldSearch`]) has every other vertex's already. A search that holds
+    /// the timer's paths has these too, and only the links the edits took are dropped
+    /// (`Search::deleteEdgeBefore` clears them in the path arrays themselves).
+    pub fn import_paths_of(&mut self, search: &mut Search<'_, '_>, vs: impl IntoIterator<Item = usize>) {
         let g = search.graph;
         let index = g.index();
+        if self.paths_held {
+            for name in std::mem::take(&mut self.cleared) {
+                let Some(&v) = index.get(&name) else { continue };
+                for p in search.paths[v].iter_mut() {
+                    p.prev = None;
+                }
+            }
+            return;
+        }
         for v in vs {
             search.paths[v].clear();
             if g.is_free_vertex(v) {
@@ -823,6 +851,111 @@ impl IncTimer {
                 })
                 .collect();
         }
+    }
+
+    /// `search`'s paths are this timer's state from now on, as the reference's path arrays are: the
+    /// paths by name are let go (or kept `beside`, for a check). `search` must have imported them.
+    /// Stored generations are not kept per path: a path's links were current when its vertex was
+    /// stored, so what they name has been remade since exactly when its generation is past the
+    /// vertex's [`Search::stored_at`]. `false`: nothing is held — a stored link names an edge that
+    /// is gone, which a search cannot say.
+    pub fn hold_paths(&mut self, search: &mut Search<'_, '_>, beside: bool) -> bool {
+        if self.paths_held {
+            return true;
+        }
+        let g = search.graph;
+        let mut stored_at = vec![NO_PATHS; g.vertices.len()];
+        if !self.paths.is_empty() {
+            for v in (0..g.vertices.len()).filter(|&v| !g.is_free_vertex(v)) {
+                let Some(stored) = g.with_vname(v, |n| self.paths.get(n)) else { continue };
+                let here = &search.paths[v];
+                if stored.len() != here.len() || stored.iter().zip(here).any(|(s, p)| s.prev.is_some() != p.prev.is_some()) {
+                    return false;
+                }
+                let current = |q: &SPrev| q.vertex_gen == self.gen_of(&q.vertex) && q.edge_gen == self.edge_gen.get(&q.edge).copied().unwrap_or(0);
+                stored_at[v] = if stored.iter().filter_map(|s| s.prev.as_ref()).all(current) { self.next_gen } else { 0 };
+            }
+        }
+        search.stored_at = stored_at;
+        self.paths_held = true;
+        self.paths_beside = beside;
+        self.cleared.clear();
+        if !beside {
+            self.paths = HashMap::new();
+        }
+        true
+    }
+
+    /// The paths back from the search that holds them into the state, by name: before it is let go
+    /// for one made again. `g`: its graph, as `edited` left it (one an edit left unusable included).
+    pub fn release_paths(&mut self, search: &HeldSearch, g: &Graph<'_>, edited: &crate::graph::Edited) {
+        if !std::mem::take(&mut self.paths_held) {
+            return;
+        }
+        let cleared = std::mem::take(&mut self.cleared);
+        if std::mem::take(&mut self.paths_beside) {
+            return;
+        }
+        let gone = |v: usize| g.is_free_vertex(v) || edited.remade.contains(&v);
+        for (v, paths) in search.paths().iter().enumerate() {
+            if gone(v) || search.stored_at[v] == NO_PATHS {
+                continue;
+            }
+            let name = g_name(g, v);
+            let cut = cleared.contains(&name);
+            let stored = paths
+                .iter()
+                .filter(|p| !p.tag.crpr.is_some_and(|c| gone(c.vertex)))
+                .map(|p| {
+                    let prev = p.prev.filter(|q| !cut && prev_stands(g, v, q) && !gone(q.vertex));
+                    let mut s = self.spath(g, &Path { prev, ..*p });
+                    if let Some(q) = &mut s.prev {
+                        for n in [&mut q.vertex_gen, &mut q.edge_gen] {
+                            if *n > search.stored_at[v] {
+                                *n = REMADE;
+                            }
+                        }
+                    }
+                    s
+                })
+                .collect();
+            self.paths.insert(name, stored);
+        }
+    }
+
+    /// Are two paths' links the same objects — the fanin's path in the same array, the same edge and
+    /// arc — the first stored when the timer's last generation was `stored_at`?
+    fn same_prev(&self, g: &Graph<'_>, stored: &Option<Prev>, new: &Option<Prev>, stored_at: u64) -> bool {
+        match (stored, new) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a == b
+                    && g.with_vname(a.vertex, |n| self.gen_of(n)) <= stored_at
+                    && (self.edge_gen.is_empty() || self.edge_gen.get(&Self::edge_key(g, a.edge)).copied().unwrap_or(0) <= stored_at)
+            }
+            _ => false,
+        }
+    }
+
+    /// [`IncTimer::arrivals_changed`] and whether the tag group is the same, against the paths the
+    /// search holds.
+    fn held_verdict(&self, search: &Search<'_, '_>, v: usize, new: &[Path]) -> (bool, bool) {
+        let stored_at = search.stored_at[v];
+        if stored_at == NO_PATHS {
+            return (!new.is_empty(), false);
+        }
+        let old = &search.paths[v];
+        let same_group = old.len() == new.len() && old.iter().all(|p| new.iter().any(|q| q.tag == p.tag));
+        let changed = if old.is_empty() {
+            !new.is_empty()
+        } else {
+            old.len() != new.len()
+                || old.iter().any(|p1| match new.iter().find(|p2| p2.tag == p1.tag) {
+                    None => true,
+                    Some(p2) => !crate::fuzzy::equal(p1.arrival, p2.arrival) || !self.same_prev(search.graph, &p1.prev, &p2.prev, stored_at),
+                })
+        };
+        (changed, same_group)
     }
 
     /// `Search::arrivalsChanged`: a different tag group, or a tag whose arrival differs beyond
@@ -850,8 +983,14 @@ impl IncTimer {
     }
 
     /// Every vertex's paths into the state (after a full pass).
-    fn store_all(&mut self, search: &Search<'_, '_>) {
+    fn store_all(&mut self, search: &mut Search<'_, '_>) {
         let g = search.graph;
+        if self.paths_held {
+            search.stored_at = vec![self.next_gen; g.vertices.len()];
+            if !self.paths_beside {
+                return;
+            }
+        }
         // Index loop kept as written: the index is used beyond this container (order and bounds unchanged).
         #[allow(clippy::needless_range_loop)]
         for v in (0..g.vertices.len()).filter(|&v| !g.is_free_vertex(v)) {
@@ -1147,18 +1286,29 @@ fn visit_arrivals(incs: &mut [IncTimer], searches: &mut [Search<'_, '_>], indexe
         };
         let g = searches[k].graph;
         let new: Vec<Path> = searches[k].arrival_paths(v);
-        let snew: Vec<SPath> = new.iter().map(|p| incs[k].spath(g, p)).collect();
-        changed |= IncTimer::arrivals_changed(incs[k].paths.get(&name), &snew);
-        if arrival_values_on() {
+        let held = incs[k].paths_held.then(|| incs[k].held_verdict(&searches[k], v, &new));
+        let by_name = !incs[k].paths_held || incs[k].paths_beside;
+        let snew: Vec<SPath> = if by_name { new.iter().map(|p| incs[k].spath(g, p)).collect() } else { Vec::new() };
+        // `setVertexArrivals`: the same tag group keeps its array.
+        let named = by_name.then(|| {
             let stored = incs[k].paths.get(&name);
-            for p in &snew {
-                let old = stored.and_then(|o| o.iter().find(|q| q.tag == p.tag)).map_or_else(|| "-".to_string(), |q| format!("{:08x}", q.arrival.to_bits()));
+            (IncTimer::arrivals_changed(stored, &snew), stored.is_some_and(|o| o.len() == snew.len() && o.iter().all(|p| snew.iter().any(|q| q.tag == p.tag))))
+        });
+        if let (Some(h), Some(n)) = (held, named) {
+            assert_eq!(h, n, "{name}, scene {k}: (changed, same tag group) from the held paths and from those by name");
+        }
+        let (c, same) = held.or(named).expect("one of the two");
+        changed |= c;
+        same_group &= same;
+        if arrival_values_on() {
+            // (a search given the stored paths has them, held or not)
+            let stored = &searches[k].paths[v];
+            for p in &new {
+                let old = stored.iter().find(|q| q.tag == p.tag).map_or_else(|| "-".to_string(), |q| format!("{:08x}", q.arrival.to_bits()));
                 let line = format!("{name}|{}|{}|{}|{old}|{:08x}", p.tag.rf, p.tag.mm, u8::from(p.tag.is_clock), p.arrival.to_bits());
                 incs[k].arrival_values.push(line);
             }
         }
-        // `setVertexArrivals`: the same tag group keeps its array.
-        same_group &= incs[k].paths.get(&name).is_some_and(|o| o.len() == snew.len() && o.iter().all(|p| snew.iter().any(|q| q.tag == p.tag)));
         news.push(Some((v, new, snew)));
     }
     for inc in incs.iter_mut() {
@@ -1195,7 +1345,12 @@ fn visit_arrivals(incs: &mut [IncTimer], searches: &mut [Search<'_, '_>], indexe
             p
         }).collect();
         let inc = &mut incs[k];
-        inc.paths.insert(name.clone(), stored);
+        if inc.paths_held {
+            searches[k].stored_at[v] = inc.next_gen;
+        }
+        if !inc.paths_held || inc.paths_beside {
+            inc.paths.insert(name.clone(), stored);
+        }
         inc.required_invalid(name.clone());
         // `constrainedRequiredsInvalid`: a clock arrival at a check clock pin changes the
         // required at the data pins it constrains.
@@ -1383,6 +1538,9 @@ impl IncTimer {
                 p.prev = None;
             }
         }
+        if self.paths_held {
+            self.cleared.insert(to.to_string());
+        }
     }
 
     /// A deleted or remade edge: the next one with this key is a different object.
@@ -1424,6 +1582,7 @@ impl IncTimer {
             self.written.push(self.names.intern(v));
         }
         self.paths.remove(v);
+        self.cleared.remove(v);
         self.path_gen.remove(v);
         self.levels.remove(v);
         for q in [&mut self.invalid_delays, &mut self.delay_queue, &mut self.invalid_arrivals, &mut self.arrival_queue, &mut self.invalid_requireds, &mut self.required_queue, &mut self.relevelize_from, &mut self.made] {
@@ -2184,6 +2343,19 @@ mod tests {
     /// search made again over a fresh build and given every stored path does.
     #[test]
     fn a_search_held_across_edits_is_the_one_made_again() {
+        held_across_edits(false);
+    }
+
+    // Rule (a path hangs off its vertex, and a deleted edge clears the links in the array itself):
+    // the same with the paths held by the search alone. They are kept by name beside it here, and
+    // every visit makes its verdict from both.
+    #[test]
+    fn a_search_holding_the_paths_is_the_one_made_again() {
+        held_across_edits(true);
+    }
+
+    fn held_across_edits(hold: bool) {
+        use crate::graph::Edited;
         use crate::sdc::{Clock, PortDelay, Sdc};
         let libs = libs();
         let cx = EventCtx { libs: &libs, ideal_clock_mode: false };
@@ -2228,6 +2400,9 @@ mod tests {
         inc.find_delays(&mut g, &none, None).unwrap();
         inc.hold_timed(&mut g).unwrap();
         let mut s = Search::in_graph_order(&g, &sdc);
+        if hold {
+            assert!(inc.hold_paths(&mut s, true));
+        }
         inc.find_arrivals(&mut s, None).unwrap();
         inc.find_requireds(&mut s, None).unwrap();
         assert!(s.paths.iter().all(|p| !p.is_empty()), "every pin is on the one path");
@@ -2259,9 +2434,23 @@ mod tests {
                 assert_eq!(s.differs_from_fresh(&fresh), None, "step {k}, {when}");
             };
             let (mut other, mut f) = by_name(&inc, &mut g);
+            if hold {
+                // let go after an edit it cannot stand over: the state a fresh search is given is
+                // the one by name
+                let mut alone = inc.clone();
+                alone.paths = HashMap::new();
+                alone.paths_beside = false;
+                alone.release_paths(&held, &g, &edited);
+                let given = |i: &IncTimer| {
+                    let mut x = Search::in_graph_order(&f, &sdc);
+                    i.import_paths(&mut x);
+                    x
+                };
+                assert_eq!(given(&alone).differs_from_fresh(&given(&inc)), None, "step {k}, released");
+            }
             inc.relevelize(&g).unwrap();
             inc.find_delays(&mut g, &none, to).unwrap();
-            let mut s = held.resume(&g, &sdc, &edited).unwrap();
+            let mut s = held.resume(&g, &sdc, &edited).map_err(|e| e.1).unwrap();
             inc.import_paths_of(&mut s, edited.vertices.iter().copied());
             check(&inc, &s, &f, "before a pass");
             inc.find_arrivals(&mut s, to).unwrap();
@@ -2280,7 +2469,115 @@ mod tests {
             assert_eq!(inc.levels, other.levels, "step {k}");
             assert_eq!(s.vertex_id, (0..g.vertices.len()).collect::<Vec<_>>(), "a vertex's id orders its tags");
             held = s.hold();
+            if hold {
+                // written out by name, the held paths are those kept beside, but that a link whose
+                // object was remade since is only known not to be current
+                let mut alone = inc.clone();
+                alone.paths = HashMap::new();
+                alone.paths_beside = false;
+                alone.release_paths(&held, &g, &Edited::default());
+                let links = |i: &IncTimer| -> std::collections::BTreeMap<String, Vec<(String, bool)>> {
+                    let one = |p: &SPath| {
+                        let cur = p.prev.as_ref().is_none_or(|q| q.vertex_gen == i.gen_of(&q.vertex) && q.edge_gen == i.edge_gen.get(&q.edge).copied().unwrap_or(0));
+                        (format!("{:?} {:08x} {:08x} {:?}", p.tag, p.arrival.to_bits(), p.required.to_bits(), p.prev.as_ref().map(|q| (&q.vertex, &q.tag, &q.edge, q.arc))), cur)
+                    };
+                    i.paths.iter().map(|(n, ps)| (n.clone(), ps.iter().map(one).collect())).collect()
+                };
+                assert_eq!(links(&alone), links(&inc), "step {k}");
+                assert!(!alone.paths.is_empty());
+            }
         }
+    }
+
+    // Rule (`arrivalsChanged` compares each path's prev edge and prev path as objects, and
+    // `deleteEdgeBefore` clears them in the arrays): what a search holding the paths answers for
+    // each, one at a time.
+    #[test]
+    fn held_paths_tell_a_remade_link_from_the_one_stored() {
+        use crate::graph::Edited;
+        use crate::sdc::{Clock, PortDelay, Sdc};
+        let libs = libs();
+        let nl = chain("buf");
+        let sdc = Sdc { clocks: vec![Clock::new("clk", 2e-9, "", false)], input_delays: vec![PortDelay::uniform("in", 1e-10)], output_delays: vec![PortDelay::uniform("out", 1e-10)], path_delays: vec![] };
+        let g = Graph::build(&libs, &nl).unwrap();
+        let at = |n: &str| g.index()[n];
+        let (v, from) = (at("b2/A"), at("b1/X"));
+        let timed = || {
+            let mut inc = IncTimer::default();
+            inc.track_netlist(&nl);
+            let mut g = Graph::build(&libs, &nl).unwrap();
+            inc.find_delays(&mut g, &HashMap::new(), None).unwrap();
+            inc
+        };
+        let mut inc = timed();
+        let mut s = Search::in_graph_order(&g, &sdc);
+        assert!(inc.hold_paths(&mut s, false));
+        assert_eq!(inc.held_verdict(&s, v, &[]), (false, false), "nothing stored, nothing new");
+        inc.find_arrivals(&mut s, None).unwrap();
+        assert!(inc.paths.is_empty(), "no path by name");
+        let same = s.paths[v].clone();
+        assert!(same.iter().all(|p| p.prev.is_some_and(|q| q.vertex == from)));
+        assert_eq!(inc.held_verdict(&s, v, &same), (false, true), "the same paths again");
+        // the wire into it made again: the same ids and values, another edge
+        let key = IncTimer::edge_key(&g, same[0].prev.unwrap().edge);
+        let mut remade = inc.clone();
+        remade.bump_edge(key);
+        assert_eq!(remade.held_verdict(&s, v, &same), (true, true), "an edge remade since");
+        assert_eq!(remade.held_verdict(&s, at("b3/A"), &s.paths[at("b3/A")]), (false, true), "another vertex's links stand");
+        // its driver's path array made again
+        let mut array = inc.clone();
+        array.next_gen += 1;
+        array.path_gen.insert("b1/X".into(), array.next_gen);
+        assert_eq!(array.held_verdict(&s, v, &same), (true, true), "a new array at the fanin");
+        // stored again after that, the links are current
+        let mut stored = Search::in_graph_order(&g, &sdc);
+        stored.paths = s.paths.clone();
+        array.store_all(&mut stored);
+        assert_eq!(array.held_verdict(&stored, v, &same), (false, true));
+
+        let held = |s: &Search<'_, '_>| {
+            let mut c = Search::in_graph_order(&g, &sdc);
+            c.paths = s.paths.clone();
+            c.stored_at = s.stored_at.clone();
+            c.hold()
+        };
+        let linked = |s: &Search<'_, '_>, v: usize| s.paths[v].iter().any(|p| p.prev.is_some());
+        let touched = |vs: &[usize], remade: &[usize]| Edited { vertices: vs.iter().copied().collect(), remade: remade.iter().copied().collect(), swapped: false };
+        let resume = |inc: &mut IncTimer, h: HeldSearch, e: &Edited| -> (Vec<Vec<Path>>, Vec<u64>) {
+            let mut r = h.resume(&g, &sdc, e).map_err(|e| e.1).unwrap();
+            inc.import_paths_of(&mut r, e.vertices.iter().copied());
+            (r.paths.clone(), r.stored_at.clone())
+        };
+        // an edge into it deleted, and made again at the same id between the same ends
+        let mut cut = inc.clone();
+        cut.clear_prev("b2/A");
+        let (paths, _) = resume(&mut cut, held(&s), &touched(&[v], &[]));
+        assert!(paths[v].iter().all(|p| p.prev.is_none()) && paths[v].len() == same.len(), "the paths stay, their links go");
+        assert!(linked(&s, v) && cut.cleared.is_empty());
+        // a link whose edge id is now another edge
+        let mut moved = Search::in_graph_order(&g, &sdc);
+        moved.paths = s.paths.clone();
+        moved.stored_at = s.stored_at.clone();
+        let other = g.in_edges[at("b3/A")][0];
+        moved.paths[v].iter_mut().for_each(|p| p.prev.as_mut().unwrap().edge = other);
+        let (paths, _) = resume(&mut inc.clone(), moved.hold(), &touched(&[v], &[]));
+        assert!(paths[v].iter().all(|p| p.prev.is_none()), "a dead link");
+        // a pin deleted and another made at its id: no paths, and none ever stored
+        let (paths, stored_at) = resume(&mut inc.clone(), held(&s), &touched(&[v], &[v]));
+        assert_eq!((paths[v].len(), stored_at[v]), (0, NO_PATHS));
+        assert_ne!(stored_at[from], NO_PATHS);
+        // let go: every other pin's paths by name, not the remade one's; a remade link is no object's
+        remade.release_paths(&held(&s), &g, &touched(&[v], &[]));
+        assert_eq!(remade.paths["b2/A"][0].prev.as_ref().unwrap().edge_gen, REMADE);
+        assert_eq!(remade.paths["b3/A"][0].prev.as_ref().unwrap().edge_gen, 0);
+        inc.release_paths(&held(&s), &g, &touched(&[v], &[v]));
+        assert!(!inc.paths.contains_key("b2/A") && inc.paths.contains_key("b1/X"));
+        // and held again from the names, the verdicts are those of the names
+        let mut again = Search::in_graph_order(&g, &sdc);
+        remade.import_paths(&mut again);
+        assert!(remade.hold_paths(&mut again, false));
+        assert_eq!(remade.held_verdict(&again, v, &same), (true, true));
+        assert_eq!(remade.held_verdict(&again, at("b3/A"), &s.paths[at("b3/A")]), (false, true));
     }
 
     /// A search is not held over an edit that can change more than its paths: a pin of the clock
@@ -2294,7 +2591,7 @@ mod tests {
         let g = Graph::build(&libs, &nl).unwrap();
         let sdc = Sdc { clocks: vec![Clock::new("clk", 2e-9, "in", false)], input_delays: vec![], output_delays: vec![], path_delays: vec![] };
         let at = |n: &str| g.index()[n];
-        let try_one = |e: &Edited| Search::in_graph_order(&g, &sdc).hold().resume(&g, &sdc, e).map(|_| ());
+        let try_one = |e: &Edited| Search::in_graph_order(&g, &sdc).hold().resume(&g, &sdc, e).map(|_| ()).map_err(|e| e.1);
         assert_eq!(try_one(&Edited::default()), Ok(()));
         assert_eq!(try_one(&Edited { swapped: true, ..Default::default() }), Err("a cell swapped"));
         assert_eq!(try_one(&Edited { vertices: [at("b2/A")].into(), ..Default::default() }), Err("a clock pin edited"), "the clock reaches every pin of the chain");
