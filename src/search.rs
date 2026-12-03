@@ -279,6 +279,7 @@ fn clock_network_of(graph: &Graph<'_>, sdc: &Sdc, want: impl Fn(&crate::sdc::Clo
         for &e in &graph.out_edges[v] {
             let thru = match graph.edges[e].kind {
                 EdgeKind::Wire => true,
+                EdgeKind::Free => false,
                 EdgeKind::Gate { set } => graph.arc_set(e, set).role == Role::Combinational,
             };
             let to = graph.edges[e].to;
@@ -1068,7 +1069,7 @@ impl<'g, 'a> Search<'g, 'a> {
     pub(crate) fn role(&self, e: usize) -> Option<Role> {
         match self.graph.edges[e].kind {
             EdgeKind::Gate { set } => Some(self.graph.arc_set(e, set).role),
-            EdgeKind::Wire => None,
+            EdgeKind::Wire | EdgeKind::Free => None,
         }
     }
 
@@ -1080,6 +1081,7 @@ impl<'g, 'a> Search<'g, 'a> {
     pub(crate) fn arcs_from(&self, e: usize, from_rf: usize) -> Vec<ArcRef> {
         match self.graph.edges[e].kind {
             EdgeKind::Wire => vec![ArcRef { index: from_rf, to_rf: from_rf }],
+            EdgeKind::Free => Vec::new(),
             EdgeKind::Gate { set } => self.graph.arc_set(e, set).arcs.iter().enumerate().filter(|(_, a)| a.from_rf == from_rf).map(|(k, a)| ArcRef { index: k, to_rf: a.to_rf }).collect(),
         }
     }
@@ -2890,7 +2892,7 @@ mod tests {
         let gates: Vec<(usize, usize)> = (0..g.edges.len())
             .filter_map(|e| match g.edges[e].kind {
                 EdgeKind::Gate { set } => Some((e, set)),
-                EdgeKind::Wire => None,
+                EdgeKind::Wire | EdgeKind::Free => None,
             })
             .collect();
         let by_name: Vec<*const crate::liberty::ArcSet> = gates.iter().map(|&(e, set)| g.arc_set(e, set) as *const _).collect();

@@ -26,8 +26,10 @@ use crate::liberty::{ArcSet, Cell, Library, MAX, MIN};
 /// than the editing one replays on its own slews and delays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrayOp {
-    /// `makeVertex`: a vertex appended, its slews 0.
-    Vertex,
+    /// `makeVertex`: vertex `.0` made (at a freed id or appended), its slews 0.
+    Vertex(usize),
+    /// `deleteVertex`: vertex `.0`'s id free; nothing kept by it stands.
+    DeleteVertex(usize),
     /// `makeEdge`: edge `.0` made (at a freed id or appended) with `.1` delay rows, all 0.
     Edge(usize, usize),
     /// `deleteEdge`: edge `.0`'s delays gone, its id free.
@@ -168,7 +170,9 @@ pub fn apply_edits<'a>(gs: &mut [Graph<'a>], link_scene: usize, mut edit: impl F
 fn replay(g: &mut Graph<'_>, ops: &[ArrayOp]) {
     for op in ops {
         match *op {
-            ArrayOp::Vertex => g.slew.push([[0.0; 2]; 2]),
+            ArrayOp::Vertex(v) if v < g.slew.len() => g.slew[v] = [[0.0; 2]; 2],
+            ArrayOp::Vertex(_) => g.slew.push([[0.0; 2]; 2]),
+            ArrayOp::DeleteVertex(v) => g.forget_vertex(v),
             ArrayOp::Edge(e, rows) if e < g.delay.len() => g.delay[e] = vec![[0.0; 2]; rows],
             ArrayOp::Edge(_, rows) => g.delay.push(vec![[0.0; 2]; rows]),
             ArrayOp::DeleteEdge(e) => g.delay[e].clear(),
@@ -561,7 +565,7 @@ mod tests {
             .enumerate()
             .filter_map(|(e, ed)| match ed.kind {
                 EdgeKind::Gate { set } => Some((g.vname(ed.from), g.vname(ed.to), delay(&g.arc_set(e, set).arcs[0]))),
-                EdgeKind::Wire => None,
+                EdgeKind::Wire | EdgeKind::Free => None,
             })
             .collect()
     }
@@ -646,6 +650,43 @@ mod tests {
         }
     }
 
+    /// A pin deleted and an id made again reach every view: what each keeps by vertex id goes with
+    /// the deleted pin, and the next pin of the id starts with slews of 0 in all of them.
+    #[test]
+    fn a_deleted_pins_values_leave_every_view() {
+        let (slow, fast) = ([lib("slow", true, 1.0)], [lib("fast", true, 0.5)]);
+        let mut with_buf = netlist();
+        with_buf.insts.push(crate::netlist::inst("b1", "buf"));
+        Arc::make_mut(&mut with_buf.nets[2]).pins = vec![Conn::Inst(0, "Y".into()), Conn::Inst(1, "A".into())];
+        with_buf.nets.push(Net { name: "y2".into(), pins: vec![Conn::Inst(1, "Y".into()), Conn::Port(2)] }.into());
+        let link = Graph::build_shared(&slow, Arc::new(with_buf.clone()), None).unwrap();
+        let mut views = scene_views(link, 1, &[&fast, &slow]).map_err(|(_, w)| w).unwrap();
+        let v = views[0].index()["b1/A"];
+        for g in views.iter_mut() {
+            g.slew.iter_mut().for_each(|s| *s = [[7.0; 2]; 2]);
+            g.slew_limit.insert(v, 1.0);
+        }
+        let mut gone = with_buf.clone();
+        gone.insts[1] = crate::netlist::inst("", "");
+        gone.nets[3] = Net::default().into();
+        Arc::make_mut(&mut gone.nets[2]).pins = vec![Conn::Inst(0, "Y".into()), Conn::Port(2)];
+        let ev: Vec<String> = ["iterm_disconnect|b1/A|y|x1/Y,b1/A", "iterm_disconnect|b1/Y|y2|b1/Y,y", "bterm_disconnect|y|y2|y", "bterm_connect|y|y|x1/Y,y", "net_destroy|y2|", "iterm_destroy|b1/Y|", "iterm_destroy|b1/A|", "inst_destroy|b1"].map(String::from).to_vec();
+        let slots = crate::graph::SlotDelta { insts: vec![1], nets: vec![2, 3] };
+        apply_edits(&mut views, 1, |g| g.apply_edits_held(&ev, &gone, &slots, None)).unwrap();
+        for (k, g) in views.iter().enumerate() {
+            assert!(g.is_free_vertex(v) && g.slew_limit.is_empty() && g.slew[v] == [[0.0; 2]; 2], "scene {k}");
+        }
+        // a view's value at the free id, then the id made again
+        views.iter_mut().for_each(|g| g.slew[v] = [[5.0; 2]; 2]);
+        let mut again = gone.clone();
+        again.insts.push(crate::netlist::inst("b2", "buf"));
+        let slots = crate::graph::SlotDelta { insts: vec![2], nets: vec![] };
+        apply_edits(&mut views, 1, |g| g.apply_edits_held(&["inst_create|b2|buf".to_string()], &again, &slots, None)).unwrap();
+        for (k, g) in views.iter().enumerate() {
+            assert_eq!((g.index()["b2/A"], g.slew[v]), (v, [[0.0; 2]; 2]), "scene {k}");
+        }
+    }
+
     /// Scenes built on their own (a library at another position: [`scene_views`] refuses) are
     /// each edited on their own; none takes the link's structure, whose vertices name the link's
     /// library positions. Witnessed on CoralNPU's ASAP7 scene 2 (a cell one library later than
@@ -686,7 +727,8 @@ mod tests {
         let mut next = netlist();
         Arc::make_mut(&mut next.nets[2]).pins = vec![Conn::Inst(0, "Y".into())];
         let next = Arc::new(next);
-        let ev = ["bterm_disconnect|y|y|x1/Y,y".to_string()];
+        // a port deleted is not made in place: refused after the pin before it moved
+        let ev = ["bterm_disconnect|y|y|x1/Y,y".to_string(), "bterm_destroy|y".to_string()];
         for hold in [true, false] {
             let link = Graph::build_shared(&slow, Arc::new(netlist()), None).unwrap();
             let mut views = scene_views(link, 0, &[&slow, &fast]).map_err(|(_, w)| w).unwrap();

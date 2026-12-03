@@ -85,6 +85,7 @@ impl EdgeTail {
         match ed.kind {
             EdgeKind::Gate { set } => EdgeTail::Gate { from, cell: g.vertices[ed.to].cell.clone().unwrap_or_default(), set },
             EdgeKind::Wire => EdgeTail::Wire { from },
+            EdgeKind::Free => unreachable!("a free edge id has no delay to store"),
         }
     }
 
@@ -310,6 +311,7 @@ impl IncTimer {
         match ed.kind {
             EdgeKind::Gate { set } => EdgeKey::Gate { from, to, cell: g.vertices[ed.to].cell.as_deref().unwrap_or_default().to_string(), set },
             EdgeKind::Wire => EdgeKey::Wire { from, to },
+            EdgeKind::Free => unreachable!("a free edge id has no key"),
         }
     }
 
@@ -336,6 +338,12 @@ impl IncTimer {
     /// The stored slews and delays into a graph; a vertex or edge the state has never seen
     /// starts at 0. A graph that imported this state before (and edited in place since: what it
     /// made new is 0, as here) takes only the vertices written after; one built, whole.
+    /// How many pins' slews are kept by name.
+    #[cfg(test)]
+    pub(crate) fn slews_len(&self) -> usize {
+        self.slews.len()
+    }
+
     /// The names written since the last export and still kept (a diagnostic counter).
     pub fn written_len(&self) -> usize {
         self.written.len()
@@ -431,7 +439,7 @@ impl IncTimer {
         match g.state_seq {
             // one name, two vertices (a bidirect pin): the index holds one of them, so only a
             // bidirect top-level port's pair (both taken) keeps the import to what was written
-            Some((stamp, n)) if stamp == self.stamp.0 && n >= self.written_base && n <= self.written_base + self.written.len() && (g.index().len() == g.vertices.len() || g.names_shared_only_by_bidirect_ports()) => {
+            Some((stamp, n)) if stamp == self.stamp.0 && n >= self.written_base && n <= self.written_base + self.written.len() && (g.index().len() == g.live_vertices() || g.names_shared_only_by_bidirect_ports()) => {
                 let index = g.pin_index();
                 let mut seen = std::collections::HashSet::new();
                 for name in &self.written[n - self.written_base..] {
@@ -503,7 +511,7 @@ impl IncTimer {
             assert!(self.holds(g), "export: the timer's values are held by another graph");
             return;
         }
-        self.slews = (0..g.vertices.len()).map(|v| (self.name(g, v), g.slew[v])).collect();
+        self.slews = (0..g.vertices.len()).filter(|&v| !g.is_free_vertex(v)).map(|v| (self.name(g, v), g.slew[v])).collect();
         self.delays.clear();
         self.written.clear();
         self.written_base = 0;
@@ -542,6 +550,7 @@ impl IncTimer {
             && match g.edges[e].kind {
                 EdgeKind::Gate { set } => !g.is_check(e) && !matches!(g.arc_set(e, set).role, Role::RegSetClr | Role::LatchDtoQ),
                 EdgeKind::Wire => true,
+                EdgeKind::Free => false,
             }
     }
 
@@ -553,7 +562,7 @@ impl IncTimer {
         }
         if self.levels.is_empty() {
             let l = g.levels()?;
-            self.levels = (0..g.vertices.len()).map(|v| (self.name(g, v), l[v] * LEVEL_SPACE)).collect();
+            self.levels = (0..g.vertices.len()).filter(|&v| !g.is_free_vertex(v)).map(|v| (self.name(g, v), l[v] * LEVEL_SPACE)).collect();
             self.relevelize_from.clear();
             self.made.clear();
             return Ok(());
@@ -566,7 +575,7 @@ impl IncTimer {
         let index = g.pin_index();
         // One vertex per name: only the vertices the visits raise change, so only they are read
         // and written. `VYGES_STA_CHECK_LEVELS=1`: against the whole pass, every call.
-        if index.len() == g.vertices.len() || g.names_shared_only_by_bidirect_ports() {
+        if index.len() == g.live_vertices() || g.names_shared_only_by_bidirect_ports() {
             let full = std::env::var_os("VYGES_STA_CHECK_LEVELS").is_some().then(|| {
                 let mut t = self.clone();
                 t.relevelize_all(g, &index);
@@ -678,14 +687,14 @@ impl IncTimer {
         // The map every vertex's level makes, updated in place rather than made again: each
         // vertex's level (a new one inserted, a later one of a repeated name last), then any name no
         // longer in the graph dropped.
-        for (v, &l) in level.iter().enumerate() {
+        for (v, &l) in level.iter().enumerate().filter(|&(v, _)| !g.is_free_vertex(v)) {
             let levels = &mut self.levels;
             if g.with_vname(v, |n| levels.get_mut(n).map(|x| *x = l)).is_none() {
                 let name = self.name(g, v);
                 self.levels.insert(name, l);
             }
         }
-        if self.levels.len() != g.vertices.len() {
+        if self.levels.len() != g.live_vertices() {
             self.levels.retain(|k, _| index.contains_key(&**k));
         }
     }
@@ -772,7 +781,7 @@ impl IncTimer {
     pub fn import_paths(&self, search: &mut Search<'_, '_>) {
         let g = search.graph;
         let index = g.pin_index();
-        let edges: HashMap<EdgeKey, usize> = (0..g.edges.len()).map(|e| (Self::edge_key(g, e), e)).collect();
+        let edges: HashMap<EdgeKey, usize> = (0..g.edges.len()).filter(|&e| !g.is_free_edge(e)).map(|e| (Self::edge_key(g, e), e)).collect();
         for (v, paths) in search.paths.iter_mut().enumerate().take(g.vertices.len()) {
             let Some(stored) = self.paths.get(&g.vname(v)) else { continue };
             *paths = stored
@@ -815,7 +824,7 @@ impl IncTimer {
         let g = search.graph;
         // Index loop kept as written: the index is used beyond this container (order and bounds unchanged).
         #[allow(clippy::needless_range_loop)]
-        for v in 0..g.vertices.len() {
+        for v in (0..g.vertices.len()).filter(|&v| !g.is_free_vertex(v)) {
             let stored: Vec<SPath> = search.paths[v].iter().map(|p| self.spath(g, p)).collect();
             self.paths.insert(g_name(g, v), stored);
         }
@@ -1919,7 +1928,7 @@ mod tests {
         assert!(again.hold_timed(&mut Graph::build_shared(&libs, nl1.clone(), None).unwrap()).is_err(), "held by one graph at a time");
     }
 
-    // An edit the holding graph cannot make in place (here an edge id left free) leaves it
+    // An edit the holding graph cannot make in place (here a port deleted after a pin moved) leaves it
     // part-edited; kept (`hold_failed`) and named by the netlist its vertices then refer to, its
     // values come back by name, and a fresh graph imports what the maps would have given it.
     #[test]
@@ -1928,7 +1937,7 @@ mod tests {
         let mut next = chain("buf");
         Arc::make_mut(&mut next.nets[2]).pins.pop();
         let next = Arc::new(next);
-        let ev = ["iterm_disconnect|b3/A|n2|b2/X,b3/A".to_string()];
+        let ev = ["iterm_disconnect|b3/A|n2|b2/X,b3/A".to_string(), "bterm_destroy|gone".to_string()];
         let mut inc = IncTimer::default();
         let mut g = Graph::build_shared(&libs, Arc::new(chain("buf")), None).unwrap();
         inc.find_delays(&mut g, &HashMap::new(), None).unwrap();
@@ -1938,7 +1947,7 @@ mod tests {
         inc.import(&mut g);
         inc.hold_in(&mut g).unwrap();
         g.hold_failed = true;
-        assert_eq!(g.apply_edits(&ev, next.clone(), None), Err(crate::graph::NotInPlace::Holes(1)));
+        assert_eq!(g.apply_edits(&ev, next.clone(), None), Err(crate::graph::NotInPlace::Event(ev[1].clone())));
         inc.release(&mut g).unwrap();
         let mut fresh = Graph::build_shared(&libs, next, None).unwrap();
         inc.import(&mut fresh);

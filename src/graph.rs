@@ -76,6 +76,8 @@ pub enum EdgeKind {
     /// An arc set of the instance's cell (index into `Cell::arc_sets`).
     Gate { set: usize },
     Wire,
+    /// A deleted edge's id, in no vertex's edge lists, until the next edge made takes it.
+    Free,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +230,12 @@ pub struct Graph<'a> {
     /// nets in their slots or appends them): [`Graph::apply_edits`] finds the nets its edits named
     /// without a pass over every net. Checked by name at each slot read; made again on a miss.
     net_slots: Arc<Option<HashMap<String, usize>>>,
+    /// The vertex ids deleted and not made again, the last freed last (the object table's free list:
+    /// `makeVertex` takes the last freed first, and the list outlives the command that freed them).
+    /// A free id's vertex is an input pin on no net with no edges, of no cell; it is in no name index.
+    free_vertices: Arc<Vec<usize>>,
+    /// The edge ids deleted and not made again, as [`Graph::free_vertices`]; each is [`EdgeKind::Free`].
+    free_edges: Arc<Vec<usize>>,
     /// A scene view's arc sets ([`crate::scenes`]): the structure's edges carry the LINK cell's
     /// set index, and this scene times through its own cell's set of the same key
     /// (`TimingArc::sceneArc`). `None`: the graph's sets are its own (a one-scene graph, the link view).
@@ -489,7 +497,7 @@ impl<'a> Graph<'a> {
     /// the one a fresh build makes (`VYGES_STA_CHECK_BUILD=1` checks it).
     pub fn recycle(self) {
         // its vertices may be a failed edit's: never handed to a build
-        if self.hold_failed {
+        if self.hold_failed || !self.free_vertices.is_empty() || !self.free_edges.is_empty() {
             return;
         }
         let (insts, ports) = (self.netlist.insts.clone(), self.netlist.ports.clone());
@@ -894,7 +902,7 @@ impl<'a> Graph<'a> {
                 let _ = index_cache.set(std::sync::Arc::new(map));
             }
         }
-        Some(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Default::default(), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache, arc_cache: None, topo_cache: None, net_slots: Default::default(), scene_sets: None, array_ops: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
+        Some(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Default::default(), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache, arc_cache: None, topo_cache: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
     }
 
     /// [`Graph::build_with_pins`] with each pin found by its name.
@@ -1077,7 +1085,7 @@ impl<'a> Graph<'a> {
                             // `hasChecks`: set by a check BETWEEN pins only (not a width or period)
                             x.lib.is_some_and(|l| cell(libs, l, x.cell.as_deref().unwrap_or("")).arc_sets[set].is_check_between())
                         }
-                        EdgeKind::Wire => false,
+                        EdgeKind::Wire | EdgeKind::Free => false,
                     };
                     let fanout_or_check = |x: usize| edges.iter().any(|e: &Edge| e.from == x || (e.to == x && is_check(e)));
                     let isolated = drivers.len() >= 10 && drivers.iter().all(|&d| !matches!(vertices[d].conn, Conn::Port(_)) && !fanin(d)) && loads.iter().all(|&l| !fanout_or_check(l));
@@ -1127,9 +1135,10 @@ impl<'a> Graph<'a> {
                     vec![[0.0f32; 2]; cell(libs, v.lib.unwrap(), v.cell.as_deref().unwrap()).arc_sets[set].arcs.len()]
                 }
                 EdgeKind::Wire => vec![[0.0f32; 2]; 2],
+                EdgeKind::Free => Vec::new(),
             })
             .collect();
-        Ok(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Arc::new(bidirect_inst_paths), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache: std::sync::OnceLock::new(), arc_cache: None, topo_cache: None, net_slots: Default::default(), scene_sets: None, array_ops: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
+        Ok(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Arc::new(bidirect_inst_paths), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache: std::sync::OnceLock::new(), arc_cache: None, topo_cache: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
     }
 
     /// Whether vertex `v` is a top-level port's (an instance's vertex may have no library too:
@@ -1144,7 +1153,7 @@ impl<'a> Graph<'a> {
     pub fn is_check(&self, e: usize) -> bool {
         match self.edges[e].kind {
             EdgeKind::Gate { set } => self.arc_set(e, set).role.is_timing_check(),
-            EdgeKind::Wire => false,
+            EdgeKind::Wire | EdgeKind::Free => false,
         }
     }
 
@@ -1153,7 +1162,7 @@ impl<'a> Graph<'a> {
     pub fn is_timed_check(&self, e: usize) -> bool {
         match self.edges[e].kind {
             EdgeKind::Gate { set } => matches!(self.arc_set(e, set).role, Role::Setup | Role::Hold | Role::Recovery | Role::Removal),
-            EdgeKind::Wire => false,
+            EdgeKind::Wire | EdgeKind::Free => false,
         }
     }
 
@@ -1184,7 +1193,7 @@ impl<'a> Graph<'a> {
         let edges: Vec<usize> = (0..self.edges.len()).collect();
         let sets = crate::par::map(&edges, self.thread_count, |e| match self.edges[e].kind {
             EdgeKind::Gate { set } => Some(self.arc_set_by_name(e, set)),
-            EdgeKind::Wire => None,
+            EdgeKind::Wire | EdgeKind::Free => None,
         });
         self.arc_cache = Some(Arc::new(sets));
         crate::par::add_time("arc_cache", t.elapsed().as_secs_f64());
@@ -1253,6 +1262,8 @@ impl<'a> Graph<'a> {
             // another scene's libraries: its own arc sets
             arc_cache: None, topo_cache: None,
             net_slots: self.net_slots.clone(),
+            free_vertices: self.free_vertices.clone(),
+            free_edges: self.free_edges.clone(),
             scene_sets,
             array_ops: None,
             edit_seq: None,
@@ -1275,6 +1286,8 @@ impl<'a> Graph<'a> {
         self.disabled_loops = Arc::default();
         self.loops = Arc::default();
         self.net_slots = Arc::default();
+        self.free_vertices = Arc::default();
+        self.free_edges = Arc::default();
         self.index_cache = std::sync::OnceLock::new();
         self.arc_cache = None;
         self.topo_cache = None;
@@ -1294,6 +1307,8 @@ impl<'a> Graph<'a> {
         self.disabled_loops = from.disabled_loops.clone();
         self.loops = from.loops.clone();
         self.net_slots = from.net_slots.clone();
+        self.free_vertices = from.free_vertices.clone();
+        self.free_edges = from.free_edges.clone();
         // `from` resolved its arcs in its own libraries: this view resolves its own again
         self.arc_cache = None;
         self.topo_cache = None;
@@ -1378,6 +1393,7 @@ impl<'a> Graph<'a> {
         match self.edges[e].kind {
             EdgeKind::Gate { set } => !self.is_check(e) && !matches!(self.arc_set(e, set).role, Role::RegSetClr | Role::LatchDtoQ) && !self.bidirect_inst_paths.contains(&e),
             EdgeKind::Wire => !self.bidirect_port_paths.contains(&e),
+            EdgeKind::Free => false,
         }
     }
 
@@ -1847,6 +1863,7 @@ impl<'a> Graph<'a> {
         let thru = |e: usize| match self.edges[e].kind {
             EdgeKind::Gate { set } => !self.is_check(e) && self.arc_set(e, set).role != Role::RegSetClr && !self.bidirect_inst_paths.contains(&e) && !self.disabled_loops.contains(&e),
             EdgeKind::Wire => !self.bidirect_port_paths.contains(&e),
+            EdgeKind::Free => false,
         };
         let levels = |e: usize| self.levelize_thru(e);
         let mut reached = vec![false; self.vertices.len()];
@@ -1889,7 +1906,7 @@ impl<'a> Graph<'a> {
 
     /// Every vertex's index by name (the parasitics name their nodes by pin).
     pub fn pin_index(&self) -> std::sync::Arc<HashMap<String, usize>> {
-        self.index_cache.get_or_init(|| std::sync::Arc::new((0..self.vertices.len()).map(|i| (self.vname(i), i)).collect())).clone()
+        self.shared_index().clone()
     }
 
     /// Whether every name shared by two vertices is a bidirect top-level port's (its load and its
@@ -1898,7 +1915,7 @@ impl<'a> Graph<'a> {
     pub fn names_shared_only_by_bidirect_ports(&self) -> bool {
         let ports: Vec<&str> = self.netlist.ports.iter().filter(|p| p.1 == PortDir::Inout).map(|p| p.0.as_str()).collect();
         let index = self.index();
-        index.len() + ports.len() == self.vertices.len() && ports.iter().all(|p| index.get(*p).is_some_and(|&v| matches!(self.vertices[v].conn, Conn::Port(_)) && self.vertices_named(v).count() == 2))
+        index.len() + ports.len() == self.live_vertices() && ports.iter().all(|p| index.get(*p).is_some_and(|&v| matches!(self.vertices[v].conn, Conn::Port(_)) && self.vertices_named(v).count() == 2))
     }
 
     /// The vertices of `v`'s pin: `v`, and the other of a bidirect pin's two (adjacent, same name
@@ -1910,6 +1927,47 @@ impl<'a> Graph<'a> {
         lo..=hi
     }
 
+    /// Every vertex's index by name, made now: a free id has no name.
+    fn name_index(&self) -> HashMap<String, usize> {
+        (0..self.vertices.len()).filter(|&i| !self.is_free_vertex(i)).map(|i| (self.vname(i), i)).collect()
+    }
+
+    /// Is `v` a deleted vertex's id ([`Graph::free_vertices`])? Every vertex of a library cell names
+    /// its cell; only a free id has a library and no cell.
+    pub fn is_free_vertex(&self, v: usize) -> bool {
+        let x = &self.vertices[v];
+        x.lib.is_some() && x.cell.is_none()
+    }
+
+    /// Is `e` a deleted edge's id?
+    pub fn is_free_edge(&self, e: usize) -> bool {
+        matches!(self.edges[e].kind, EdgeKind::Free)
+    }
+
+    /// How many vertices the graph has, the free ids not counted.
+    pub fn live_vertices(&self) -> usize {
+        self.vertices.len() - self.free_vertices.len()
+    }
+
+    /// How many edges the graph has, the free ids not counted.
+    pub fn live_edges(&self) -> usize {
+        self.edges.len() - self.free_edges.len()
+    }
+
+    /// What this graph keeps by vertex id about `v`, dropped: the id's next vertex is another pin.
+    pub(crate) fn forget_vertex(&mut self, v: usize) {
+        self.slew[v] = [[0.0; 2]; 2];
+        self.slew_limit.remove(&v);
+        self.slew_annotated.remove(&v);
+        self.pin_cap_cell.remove(&v);
+        self.ideal_clock.remove(&v);
+        self.ideal_clock_slew.remove(&v);
+        self.clamped.retain(|&x| x != v);
+        if let Some(blocked) = self.slew_blocked.as_mut().filter(|b| b.contains_key(&v)) {
+            Arc::make_mut(blocked).remove(&v);
+        }
+    }
+
     /// [`Graph::pin_index`], built once and borrowed.
     pub fn index(&self) -> &HashMap<String, usize> {
         self.shared_index()
@@ -1918,7 +1976,7 @@ impl<'a> Graph<'a> {
     /// [`Graph::index`] as its shared handle: a holder that must not borrow the graph takes this,
     /// never a copy of the map (one name per vertex).
     pub fn shared_index(&self) -> &std::sync::Arc<HashMap<String, usize>> {
-        self.index_cache.get_or_init(|| std::sync::Arc::new((0..self.vertices.len()).map(|i| (self.vname(i), i)).collect()))
+        self.index_cache.get_or_init(|| std::sync::Arc::new(self.name_index()))
     }
 
     /// Vertex `v`'s name: its pin's (`Network::pathName` of the vertex's pin).
@@ -2190,6 +2248,7 @@ impl<'a> Graph<'a> {
         let (kind, rf) = match self.edges[e].kind {
             // a wire's arc `k` carries transition `k` through unchanged
             EdgeKind::Wire => (DERATE_NET_DELAY, k),
+            EdgeKind::Free => unreachable!("a free edge id has no arc to derate"),
             EdgeKind::Gate { set } => {
                 let arc_set = self.arc_set(e, set);
                 let arc = &arc_set.arcs[k];
@@ -2267,6 +2326,7 @@ impl crate::levelize::LoopGraph for LevelizeView<'_, '_> {
         let set = match ed.kind {
             EdgeKind::Gate { set } => set.to_string(),
             EdgeKind::Wire => "wire".to_string(),
+            EdgeKind::Free => "free".to_string(),
         };
         format!("{} -> {} {set}", self.0.vname(ed.from), self.0.vname(ed.to))
     }
@@ -2503,7 +2563,7 @@ mod tests {
             assert!(gate.contains(&("r/SN", "r/RN", true, false)), "{gate:?}");
             assert!(gate.contains(&("r/CLK", "r/D", true, true)), "{gate:?}");
             assert!(gate.contains(&("r/CLK", "r/Q", false, false)), "{gate:?}");
-            let set_of = |e: usize| match g.edges[e].kind { EdgeKind::Gate { set } => g.arc_set(e, set), EdgeKind::Wire => unreachable!() };
+            let set_of = |e: usize| match g.edges[e].kind { EdgeKind::Gate { set } => g.arc_set(e, set), _ => unreachable!() };
             let width = (0..g.edges.len()).find(|&e| name(g.edges[e].from) == "r/CLK" && name(g.edges[e].to) == "r/CLK").unwrap();
             let nonseq = (0..g.edges.len()).find(|&e| name(g.edges[e].from) == "r/SN").unwrap();
             assert!(!set_of(width).is_check_between(), "a width check is no check between pins");

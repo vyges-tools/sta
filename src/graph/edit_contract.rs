@@ -5,8 +5,10 @@
 //! The property, from the edit API's contract (this module's parent doc and the database's
 //! callback rules), not from any known fallback: over small designs and every batch of netlist
 //! edits the database can report — instances and nets made, pins connected and disconnected, a
-//! master swapped for one with the same terminal names — `Graph::apply_edits` takes the in-place
-//! path; and after an in-place edit `IncTimer::import` reads only what was written since.
+//! master swapped for one with the same terminal names, a buffer removed — `Graph::apply_edits`
+//! (`apply_edits_held` when the batch removes one: the netlist keeps the emptied slots) takes the
+//! in-place path; the graph then equals a fresh build of the design; and after an in-place edit
+//! `IncTimer::import` reads only what was written since.
 //!
 //! Each refusal is a CLASS, named by the refusal the API itself returns. [`EXPECTED`] lists the
 //! classes still open, each with its cause. The test fails when a class appears that is not
@@ -28,8 +30,6 @@ use std::collections::BTreeMap;
 
 /// The classes still open, with their cause. Shrinks as fixes land (plan §6.3, §6.4).
 const EXPECTED: &[(&str, &str)] = &[
-    ("Holes/swaps only", "a non-equivalent swap to a cell with fewer arc sets frees an edge id; plan §6.3"),
-    ("Holes/with pin edits", "a load disconnected or moved to a driverless net frees an edge id; plan §6.4"),
     ("Netlist/loop edge deleted", "loops_kept refuses deleting a loop edge (8b1d8eb, by design); plan §6.4"),
     ("Event/iterm_*", "an edit naming an inout top port is still refused (459fef3); plan §6.4"),
 ];
@@ -133,9 +133,11 @@ enum Pin {
     P(usize),
 }
 
-/// The design as the database holds it.
+/// The design as the database holds it. A removed instance or net keeps its slot, marked gone.
 #[derive(Clone)]
 struct Model {
+    gone_insts: Vec<usize>,
+    gone_nets: Vec<usize>,
     insts: Vec<(usize, &'static str)>,
     nets: Vec<(usize, Vec<Pin>)>,
     o_inout: bool,
@@ -174,15 +176,30 @@ impl Model {
             ps.retain(|&q| q != p);
         }
     }
+    /// The netlist with the gone slots closed up, as a database read gives it.
+    fn compact(&self) -> Netlist {
+        let mut nl = self.netlist();
+        let at: Vec<usize> = (0..nl.insts.len()).map(|i| i - self.gone_insts.iter().filter(|&&g| g < i).count()).collect();
+        nl.insts.retain(|i| !i.0.is_empty());
+        nl.nets.retain(|n| !n.name.is_empty());
+        for n in &mut nl.nets {
+            for c in &mut Arc::make_mut(n).pins {
+                if let Conn::Inst(i, _) = c {
+                    *i = at[*i];
+                }
+            }
+        }
+        nl
+    }
     fn netlist(&self) -> Netlist {
         let conn = |p: Pin| match p {
             Pin::I(i, t) => Conn::Inst(i, t.into()),
             Pin::P(k) => Conn::Port(k),
         };
         Netlist {
-            insts: self.insts.iter().map(|&(n, c)| crate::netlist::inst(INSTS[n], c)).collect(),
+            insts: self.insts.iter().enumerate().map(|(k, &(n, c))| if self.gone_insts.contains(&k) { crate::netlist::inst("", "") } else { crate::netlist::inst(INSTS[n], c) }).collect(),
             ports: vec![("i".into(), PortDir::Input), ("o".into(), if self.o_inout { PortDir::Inout } else { PortDir::Output })],
-            nets: self.nets.iter().map(|(n, ps)| Arc::new(Net { name: NETS[*n].into(), pins: ps.iter().map(|&p| conn(p)).collect() })).collect(),
+            nets: self.nets.iter().enumerate().map(|(k, (n, ps))| Arc::new(Net { name: if self.gone_nets.contains(&k) { String::new() } else { NETS[*n].into() }, pins: ps.iter().map(|&p| conn(p)).collect() })).collect(),
         }
     }
 
@@ -216,10 +233,30 @@ impl Model {
         self.insts[i].1 = to;
         out.push(["swap_after", INSTS[i], ""].join("|"));
     }
-    fn any_load(&self) -> Pin {
+    fn any_load(&self) -> Option<Pin> {
         let i = any_below(self.insts.len());
+        assume(!self.gone_insts.contains(&i))?;
         let ins = input_pins(self.insts[i].1);
-        Pin::I(i, ins[any_below(ins.len())])
+        Some(Pin::I(i, ins[any_below(ins.len())]))
+    }
+    /// `dbInst` buffer `i` removed, in the order the traced reference reports it: its input and output
+    /// disconnected, each pin of its output net moved to its input's, that net deleted, then its
+    /// pins, last terminal first.
+    fn remove_buffer(&mut self, i: usize, n: usize, k: usize, out: &mut Vec<String>) {
+        let b = INSTS[self.insts[i].0];
+        self.disconnect(Pin::I(i, "A"), out);
+        self.disconnect(Pin::I(i, "Y"), out);
+        for p in self.nets[k].1.clone() {
+            self.disconnect(p, out);
+            self.connect(p, n, out);
+        }
+        out.push(["net_destroy", NETS[self.nets[k].0], ""].join("|"));
+        self.gone_nets.push(k);
+        for t in ["Y", "A"] {
+            out.push(["iterm_destroy", &format!("{b}/{t}"), ""].join("|"));
+        }
+        out.push(["inst_destroy", b].join("|"));
+        self.gone_insts.push(i);
     }
 }
 
@@ -227,7 +264,7 @@ impl Model {
 /// with no driver, each input pin and port `o` on any of those nets or none.
 fn any_design() -> Model {
     let cells = ["buf", "f1", "f2", "f3"];
-    let mut m = Model { insts: vec![(0, cells[any_below(4)]), (1, cells[any_below(4)])], nets: vec![(0, vec![]), (1, vec![]), (2, vec![]), (3, vec![])], o_inout: any_bool() };
+    let mut m = Model { gone_insts: vec![], gone_nets: vec![], insts: vec![(0, cells[any_below(4)]), (1, cells[any_below(4)])], nets: vec![(0, vec![]), (1, vec![]), (2, vec![]), (3, vec![])], o_inout: any_bool() };
     for i in 0..2 {
         m.attach(Pin::I(i, "Y"), 1 + i);
         for &t in input_pins(m.insts[i].1) {
@@ -246,17 +283,18 @@ fn any_design() -> Model {
 }
 
 /// One edit as the resizer and the database may make it: its kind (0 swap, 1 buffer insertion,
-/// 2 load moved, 3 load disconnected, 4 load connected), or `None` when not valid here.
+/// 2 load moved, 3 load disconnected, 4 load connected, 5 buffer removed), or `None` when not valid here.
 fn edit(m: &mut Model, out: &mut Vec<String>, op: usize) -> Option<usize> {
     match op {
         0 => {
             let i = any_below(m.insts.len());
             let to = FAMILY[any_below(3)];
+            assume(!m.gone_insts.contains(&i))?;
             assume(is_family(m.insts[i].1) && m.insts[i].1 != to)?;
             m.swap(i, to, out);
         }
         1 => {
-            let p = m.any_load();
+            let p = m.any_load()?;
             let n = m.net_of(p)?;
             assume(m.insts.len() < INSTS.len())?;
             let b = m.create_inst("buf", out);
@@ -267,21 +305,30 @@ fn edit(m: &mut Model, out: &mut Vec<String>, op: usize) -> Option<usize> {
             m.connect(p, k, out);
         }
         2 => {
-            let p = m.any_load();
+            let p = m.any_load()?;
             let k = any_below(m.nets.len());
+            assume(!m.gone_nets.contains(&k))?;
             let n = m.net_of(p)?;
             assume(n != k)?;
             m.disconnect(p, out);
             m.connect(p, k, out);
         }
         3 => {
-            let p = m.any_load();
+            let p = m.any_load()?;
             m.net_of(p)?;
             m.disconnect(p, out);
         }
+        5 => {
+            let i = any_below(m.insts.len());
+            assume(m.insts[i].1 == "buf" && !m.gone_insts.contains(&i))?;
+            let (n, k) = (m.net_of(Pin::I(i, "A"))?, m.net_of(Pin::I(i, "Y"))?);
+            assume(n != k)?;
+            m.remove_buffer(i, n, k, out);
+        }
         _ => {
-            let p = m.any_load();
+            let p = m.any_load()?;
             let k = any_below(m.nets.len());
+            assume(!m.gone_nets.contains(&k))?;
             assume(m.net_of(p).is_none())?;
             m.connect(p, k, out);
         }
@@ -297,6 +344,19 @@ enum Answer {
     StubRebuild,
 }
 
+/// The class of a graph made in place that is not the one a fresh build makes.
+const DIFFERS: &str = "differs from a fresh build";
+
+/// The batch made on the graph: by the held path when it removed anything (the slots then stay).
+fn apply(g: &mut Graph<'_>, m: &Model, events: &[String], pins: &HashMap<String, Vec<String>>) -> Result<(), NotInPlace> {
+    if m.gone_insts.is_empty() {
+        return g.apply_edits(events, Arc::new(m.netlist()), Some(pins));
+    }
+    let next = m.netlist();
+    let slots = SlotDelta { insts: (0..next.insts.len()).collect(), nets: (0..next.nets.len()).collect() };
+    g.apply_edits_held(events, &next, &slots, Some(pins))
+}
+
 /// A design, a graph built over it, a batch of edits and the graph edited: the answer, and a mask
 /// of the edit kinds in the batch. `None`: a rejected draw.
 fn edit_any_batch(answer: Answer) -> Option<(Result<(), NotInPlace>, u8)> {
@@ -307,12 +367,22 @@ fn edit_any_batch(answer: Answer) -> Option<(Result<(), NotInPlace>, u8)> {
     let n = 1 + any_below(MAX_EDITS);
     let mut kinds = 0u8;
     for _ in 0..n {
-        kinds |= 1 << edit(&mut m, &mut events, any_below(5))?;
+        kinds |= 1 << edit(&mut m, &mut events, any_below(6))?;
     }
     Some(match answer {
-        Answer::Real => (g.apply_edits(&events, Arc::new(m.netlist()), Some(&pins)), kinds),
+        Answer::Real => {
+            let r = apply(&mut g, &m, &events, &pins);
+            if r.is_ok() {
+                let nl = m.compact();
+                let fresh = Graph::build_with_pins(&libs, &nl, Some(&pins)).ok()?;
+                if let Some(why) = g.differs_from_build(&fresh) {
+                    return Some((Err(NotInPlace::Netlist(format!("{DIFFERS}: {why}"))), kinds));
+                }
+            }
+            (r, kinds)
+        }
         Answer::StubInPlace => (Ok(()), kinds),
-        Answer::StubRebuild => (Err(NotInPlace::Holes(1)), kinds),
+        Answer::StubRebuild => (Err(NotInPlace::Event("stub".into())), kinds),
     })
 }
 
@@ -327,9 +397,9 @@ fn import_after_edit() -> Option<Result<(), &'static str>> {
     t.import(&mut g);
     let mut events = Vec::new();
     for _ in 0..1 + any_below(MAX_EDITS) {
-        edit(&mut m, &mut events, any_below(5))?;
+        edit(&mut m, &mut events, any_below(6))?;
     }
-    g.apply_edits(&events, Arc::new(m.netlist()), Some(&pins)).ok()?;
+    apply(&mut g, &m, &events, &pins).ok()?;
     const SENTINEL: f32 = 7.0;
     for s in g.slew.iter_mut() {
         *s = [[SENTINEL; 2]; 2];
@@ -339,15 +409,14 @@ fn import_after_edit() -> Option<Result<(), &'static str>> {
 }
 
 /// The class of a refusal, by the API's own answer.
-fn class((r, kinds): &(Result<(), NotInPlace>, u8)) -> Option<&'static str> {
+fn class((r, _): &(Result<(), NotInPlace>, u8)) -> Option<&'static str> {
     Some(match r {
         Ok(()) => return None,
-        Err(NotInPlace::Holes(_)) if *kinds == 1 => "Holes/swaps only",
-        Err(NotInPlace::Holes(_)) => "Holes/with pin edits",
         Err(NotInPlace::Event(e)) if e.starts_with("swap_before") => "Event/swap",
         Err(NotInPlace::Event(e)) if e.starts_with("inst_create") => "Event/inst_create",
         Err(NotInPlace::Event(e)) if e.starts_with("iterm_") => "Event/iterm_*",
         Err(NotInPlace::Event(_)) => "Event/other",
+        Err(NotInPlace::Netlist(m)) if m.starts_with(DIFFERS) => DIFFERS,
         Err(NotInPlace::Netlist(m)) if m.contains("loop") => "Netlist/loop edge deleted",
         Err(NotInPlace::Netlist(_)) => "Netlist/other",
     })

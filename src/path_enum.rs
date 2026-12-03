@@ -63,6 +63,7 @@ struct Diversion {
 fn arc_identity(s: &Search<'_, '_>, e: usize, arc: usize) -> (bool, usize, usize) {
     match s.graph.edges[e].kind {
         EdgeKind::Wire => (true, 0, arc),
+        EdgeKind::Free => unreachable!("a free edge id is on no path"),
         EdgeKind::Gate { set } => (false, set, arc),
     }
 }

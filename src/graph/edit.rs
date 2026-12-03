@@ -12,14 +12,20 @@
 //!   driver to another keeps the id of the edge it lost;
 //! - an equivalent-arcs swap keeps every edge (the arc sets correspond index for index); any other
 //!   swap deletes the arcs out of the instance's inputs, newest first, and makes the new cell's;
+//! - a pin deleted (`deletePinBefore`, an instance's pins last terminal first) frees its vertex id and
+//!   the ids of the edges it still has; the next vertex made takes the LAST freed, and both free
+//!   lists outlive the batch, as the object tables' do;
 //! - a vertex's slews and an edge's delays stay with it: nothing is imported;
 //! - an instance or net the database made at a reused id lands mid-order in the netlist: the
 //!   instance and net indices the vertices hold move up past it; the vertices themselves do not
 //!   (the vertex table appends) — see [`Graph::check_extends`].
 //!
-//! What is not edited in place — a vertex or net deleted, a port made, an edit that leaves an edge
-//! id free, a netlist whose existing instances or nets moved other than by an insertion — is
-//! refused, and the caller builds the graph again.
+//! A deletion is made in place by [`Graph::apply_edits_held`] only: there the netlist keeps the
+//! deleted instance's and net's slots, empty, so nothing the vertices index moves.
+//!
+//! What is not edited in place — a port made or deleted, a loop edge deleted, a netlist whose existing
+//! instances or nets moved other than by an insertion — is refused, and the caller builds the graph
+//! again.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,8 +40,6 @@ use crate::netlist::{Conn, Netlist};
 pub enum NotInPlace {
     /// An edit not made in place.
     Event(String),
-    /// Edge ids left free at the end of the batch.
-    Holes(usize),
     /// The new netlist moved an instance, port or net the graph indexes.
     Netlist(String),
 }
@@ -44,18 +48,16 @@ impl std::fmt::Display for NotInPlace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NotInPlace::Event(e) => write!(f, "edit not made in place: {e}"),
-            NotInPlace::Holes(n) => write!(f, "{n} edge id(s) left free"),
             NotInPlace::Netlist(m) => write!(f, "netlist: {m}"),
         }
     }
 }
 
-/// The edit state of one batch: the vertex index by name, the free edge ids, the pins whose net may
+/// The edit state of one batch: the vertex index by name, the pins whose net may
 /// have changed and the nets the edits named, the build's master-pin filter, and whether the swap
 /// in progress has equivalent arcs (`swap_master_arcs_equiv_`).
 struct Batch<'p> {
     index: HashMap<String, usize>,
-    free: Vec<usize>,
     touched: Vec<usize>,
     nets: std::collections::HashSet<String>,
     pins: Option<&'p HashMap<String, Vec<String>>>,
@@ -72,6 +74,9 @@ struct Batch<'p> {
 struct Moves {
     at: Vec<usize>,
     made_at: HashMap<String, usize>,
+    /// An appended slot left empty: an instance the batch both made and deleted (its vertices are
+    /// gone by the batch's end, whichever such slot they name).
+    made_and_gone: Option<usize>,
     nets: NetMoves,
 }
 
@@ -105,12 +110,12 @@ impl SlotDelta {
     }
 }
 
-/// The net names the edits named (made, connected to, disconnected from), in first-named order.
+/// The net names the edits named (made, deleted, connected to, disconnected from), in first-named order.
 fn named_nets(events: &[String]) -> Vec<&str> {
     let mut named: Vec<&str> = Vec::new();
     for ev in events {
         let f: Vec<&str> = ev.split('|').collect();
-        if let ["net_create", net, ..] | ["iterm_connect" | "bterm_connect" | "iterm_disconnect" | "bterm_disconnect", _, net, _] = f.as_slice() {
+        if let ["net_create" | "net_destroy", net, ..] | ["iterm_connect" | "bterm_connect" | "iterm_disconnect" | "bterm_disconnect", _, net, _] = f.as_slice() {
             if !named.contains(net) {
                 named.push(net);
             }
@@ -253,17 +258,30 @@ impl<'a> Graph<'a> {
         }
         let made: std::collections::HashSet<&str> = events.iter().filter_map(|e| e.strip_prefix("inst_create|")).filter_map(|r| r.split('|').next()).collect();
         let mut made_at = HashMap::new();
+        let mut made_and_gone = None;
         for (j, i) in next.insts.iter().enumerate().skip(old.insts.len()) {
+            if i.0.is_empty() {
+                made_and_gone = Some(j);
+                continue;
+            }
             if !made.contains(i.0.as_str()) {
                 return Err(NotInPlace::Netlist("an instance moved".into()));
             }
             made_at.insert(i.0.clone(), j);
         }
+        // a listed instance keeps its name in its slot, or was deleted and left it empty
+        let gone: std::collections::HashSet<&str> = events.iter().filter_map(|e| e.strip_prefix("inst_destroy|")).collect();
+        for &k in slots.insts.iter().filter(|&&k| k < old.insts.len()) {
+            let (was, is) = (&old.insts[k].0, &next.insts[k].0);
+            if was != is && !(is.is_empty() && gone.contains(was.as_str())) {
+                return Err(NotInPlace::Netlist("an instance moved".into()));
+            }
+        }
         let named = named_nets(events);
         let mut named_old: Vec<usize> = slots.nets.iter().copied().filter(|&k| k < old.nets.len() && named.contains(&old.nets[k].name.as_str())).collect();
         named_old.sort_unstable();
         named_old.dedup();
-        Ok(Moves { at: vec![old.insts.len(); made_at.len()], made_at, nets: NetMoves { named_old, ..NetMoves::default() } })
+        Ok(Moves { at: vec![old.insts.len(); made_at.len()], made_at, made_and_gone, nets: NetMoves { named_old, ..NetMoves::default() } })
     }
 
     /// The graph's netlist made its own (copied once, the first time another holds it) and set to
@@ -308,17 +326,17 @@ impl<'a> Graph<'a> {
                 if std::env::var_os("VYGES_STA_INDEX_TRACE").is_some() {
                     eprintln!("VYGINDEX|built|{}", self.vertices.len());
                 }
-                (0..self.vertices.len()).map(|i| (self.vname(i), i)).collect()
+                self.name_index()
             }
         };
         // A bidirect top-level port is two vertices under one name (load, then driver); a design's
         // inout pads alone on their nets are never edited, so they do not stop the edit. Any other
         // shared name does.
         let bidirect_ports: std::collections::HashSet<String> = self.netlist.ports.iter().filter(|p| p.1 == crate::netlist::PortDir::Inout).map(|p| p.0.clone()).collect();
-        if index.len() + bidirect_ports.len() != self.vertices.len() {
+        if index.len() + bidirect_ports.len() != self.live_vertices() {
             return Err(NotInPlace::Event("a pin name shared by two vertices".into()));
         }
-        Ok(Batch { index, free: Vec::new(), touched: Vec::new(), nets: std::collections::HashSet::new(), pins, swap_equiv: false, swapped: Vec::new(), bidirect_ports })
+        Ok(Batch { index, touched: Vec::new(), nets: std::collections::HashSet::new(), pins, swap_equiv: false, swapped: Vec::new(), bidirect_ports })
     }
 
     /// Each event made on the graph, in order (one function per callback).
@@ -350,11 +368,19 @@ impl<'a> Graph<'a> {
                 ["net_create", net, ..] => {
                     b.nets.insert(net.to_string());
                 }
+                ["iterm_destroy", pin, ..] => self.delete_pin_before(pin, b),
+                // its pins are gone already (`deleteInstancePinsBefore`), and the timer's constraints on
+                // it are not the graph's
+                ["inst_destroy", _inst] => {}
+                // `deleteNetBefore`: each pin still on the net disconnected
+                ["net_destroy", net, pins, ..] => {
+                    b.nets.insert(net.to_string());
+                    for p in pins.split(',').filter(|p| !p.is_empty()) {
+                        self.disconnect_pin_before(p, b);
+                    }
+                }
                 _ => return Err(NotInPlace::Event(ev.clone())),
             }
-        }
-        if !b.free.is_empty() {
-            return Err(NotInPlace::Holes(b.free.len()));
         }
         Ok(())
     }
@@ -405,9 +431,9 @@ impl<'a> Graph<'a> {
             None => named.iter().any(|x| x.len() == n.len() && *x == n),
         };
         match Self::align_nets(old, next, &at, &is_named) {
-            Ok(nets) => Ok(Moves { at, made_at, nets }),
+            Ok(nets) => Ok(Moves { at, made_at, made_and_gone: None, nets }),
             // a rename no edit named (a name swapped onto an appended net): the slots stand
-            Err(_) if at.iter().all(|&p| p >= old.insts.len()) && Self::renamed_to_appended(old, next) => Ok(Moves { at, made_at, nets: NetMoves::default() }),
+            Err(_) if at.iter().all(|&p| p >= old.insts.len()) && Self::renamed_to_appended(old, next) => Ok(Moves { at, made_at, made_and_gone: None, nets: NetMoves::default() }),
             Err(why) => Err(why),
         }
     }
@@ -511,14 +537,14 @@ impl<'a> Graph<'a> {
 
     /// `Sta::makeInstanceAfter`: `makePinVertices` (the liberty cell's ports, as the master has
     /// them), then `makeInstanceEdges`.
-    /// The vertices are appended (the vertex table's next ids); each holds the instance's index in
+    /// The vertices take the vertex table's next ids; each holds the instance's index in
     /// the new netlist, which after a deletion is mid-order ([`Graph::check_extends`]).
     fn make_instance_after(&mut self, moves: &Moves, inst: &str, master: &str, b: &mut Batch<'_>) -> Result<(), NotInPlace> {
         let Some(lib) = self.libs.iter().position(|l| l.cells.contains_key(master)) else {
             // a physical-only cell: nothing to time
             return Ok(());
         };
-        let i = *moves.made_at.get(inst).ok_or_else(|| NotInPlace::Netlist(format!("instance {inst} not in the netlist")))?;
+        let i = moves.made_at.get(inst).copied().or(moves.made_and_gone).ok_or_else(|| NotInPlace::Netlist(format!("instance {inst} not in the netlist")))?;
         let has = b.pins.and_then(|m| m.get(master));
         let c = cell(self.libs, lib, master);
         let cell_name: Arc<str> = Arc::from(master);
@@ -541,17 +567,52 @@ impl<'a> Graph<'a> {
         Ok(())
     }
 
-    /// `Graph::makeVertex`: the next vertex, its slews 0, on no net.
-    fn make_vertex(&mut self, v: Vertex) -> usize {
-        super::uniq(&mut self.vertices).push(v);
-        super::uniq(&mut self.in_edges).push(Vec::new());
-        super::uniq(&mut self.out_edges).push(Vec::new());
-        super::uniq(&mut self.vertex_net).push(None);
-        self.slew.push([[0.0; 2]; 2]);
+    /// `Graph::makeVertex`: a free id if there is one (the last freed), else the next; its slews 0,
+    /// on no net.
+    fn make_vertex(&mut self, x: Vertex) -> usize {
+        let v = match super::uniq(&mut self.free_vertices).pop() {
+            Some(v) => {
+                super::uniq(&mut self.vertices)[v] = x;
+                self.slew[v] = [[0.0; 2]; 2];
+                v
+            }
+            None => {
+                super::uniq(&mut self.vertices).push(x);
+                super::uniq(&mut self.in_edges).push(Vec::new());
+                super::uniq(&mut self.out_edges).push(Vec::new());
+                super::uniq(&mut self.vertex_net).push(None);
+                self.slew.push([[0.0; 2]; 2]);
+                self.vertices.len() - 1
+            }
+        };
         if let Some(ops) = &mut self.array_ops {
-            ops.push(crate::scenes::ArrayOp::Vertex);
+            ops.push(crate::scenes::ArrayOp::Vertex(v));
         }
-        self.vertices.len() - 1
+        v
+    }
+
+    /// `Sta::deletePinBefore` -> `Graph::deleteVertex`: the edges still into the pin, then the ones out
+    /// of it, each newest first, then the vertex; every id goes on its free list. (An instance's
+    /// pins come last terminal first, so its input's vertex is the next one made.) A pin the graph
+    /// has no vertex for (a supply) is nothing to it.
+    fn delete_pin_before(&mut self, pin: &str, b: &mut Batch<'_>) {
+        let Some(v) = b.index.remove(pin) else { return };
+        let edges: Vec<usize> = self.in_edges[v].iter().rev().chain(self.out_edges[v].iter().rev()).copied().collect();
+        for e in edges {
+            // a pin's arc to itself (a width check) is in both lists
+            if !self.is_free_edge(e) {
+                self.delete_edge(e);
+            }
+        }
+        let x = &mut super::uniq(&mut self.vertices)[v];
+        // what a free id reads as: an input pin on no net, of no cell
+        (x.is_driver, x.lib, x.cell) = (false, Some(0), None);
+        super::uniq(&mut self.vertex_net)[v] = None;
+        super::uniq(&mut self.free_vertices).push(v);
+        self.forget_vertex(v);
+        if let Some(ops) = &mut self.array_ops {
+            ops.push(crate::scenes::ArrayOp::DeleteVertex(v));
+        }
     }
 
     /// `Graph::makeInstanceEdges`: an edge per arc set of the cell between two of the instance's
@@ -565,15 +626,15 @@ impl<'a> Graph<'a> {
                 continue;
             }
             let (Some(&f), Some(&t)) = (b.index.get(&format!("{inst}/{}", set.from)), b.index.get(&format!("{inst}/{}", set.to))) else { continue };
-            self.make_edge(f, t, EdgeKind::Gate { set: k }, set.arcs.len(), b);
+            self.make_edge(f, t, EdgeKind::Gate { set: k }, set.arcs.len());
         }
     }
 
     /// `Graph::makeEdge`: a free id if there is one (the last freed), else the next; newest in both
     /// lists; delays 0 (`initArcDelays`).
-    fn make_edge(&mut self, from: usize, to: usize, kind: EdgeKind, rows: usize, b: &mut Batch<'_>) -> usize {
+    fn make_edge(&mut self, from: usize, to: usize, kind: EdgeKind, rows: usize) -> usize {
         let edge = Edge { from, to, kind };
-        let e = match b.free.pop() {
+        let e = match super::uniq(&mut self.free_edges).pop() {
             Some(e) => {
                 super::uniq(&mut self.edges)[e] = edge;
                 self.delay[e] = vec![[0.0; 2]; rows];
@@ -594,7 +655,7 @@ impl<'a> Graph<'a> {
     }
 
     /// `Graph::deleteEdge`: out of both lists (the rest keep their order), its id free.
-    fn delete_edge(&mut self, e: usize, b: &mut Batch<'_>) {
+    fn delete_edge(&mut self, e: usize) {
         let Edge { from, to, .. } = self.edges[e];
         super::uniq(&mut self.out_edges)[from].retain(|&x| x != e);
         super::uniq(&mut self.in_edges)[to].retain(|&x| x != e);
@@ -602,7 +663,8 @@ impl<'a> Graph<'a> {
         if let Some(ops) = &mut self.array_ops {
             ops.push(crate::scenes::ArrayOp::DeleteEdge(e));
         }
-        b.free.push(e);
+        super::uniq(&mut self.edges)[e].kind = EdgeKind::Free;
+        super::uniq(&mut self.free_edges).push(e);
         // `Levelize::deleteEdgeBefore`: a loop edge deleted makes the next levelization start
         // from scratch, loops broken again over the edited graph.
         super::uniq(&mut self.disabled_loops).remove(&e);
@@ -620,12 +682,12 @@ impl<'a> Graph<'a> {
         if self.vertices[v].is_driver {
             let loads: Vec<usize> = others.iter().copied().filter(|&l| !self.vertices[l].is_driver).collect();
             for l in loads {
-                self.make_edge(v, l, EdgeKind::Wire, 2, b);
+                self.make_edge(v, l, EdgeKind::Wire, 2);
             }
         } else {
             let drivers: Vec<usize> = others.iter().copied().filter(|&d| self.vertices[d].is_driver).collect();
             for d in drivers {
-                self.make_edge(d, v, EdgeKind::Wire, 2, b);
+                self.make_edge(d, v, EdgeKind::Wire, 2);
             }
         }
     }
@@ -638,7 +700,7 @@ impl<'a> Graph<'a> {
         let list = if self.vertices[v].is_driver { &self.out_edges[v] } else { &self.in_edges[v] };
         let wires: Vec<usize> = list.iter().rev().copied().filter(|&e| matches!(self.edges[e].kind, EdgeKind::Wire)).collect();
         for e in wires {
-            self.delete_edge(e, b);
+            self.delete_edge(e);
         }
     }
 
@@ -692,7 +754,7 @@ impl<'a> Graph<'a> {
             for v in inputs {
                 let gates: Vec<usize> = self.out_edges[v].iter().rev().copied().filter(|&e| matches!(self.edges[e].kind, EdgeKind::Gate { .. })).collect();
                 for e in gates {
-                    self.delete_edge(e, b);
+                    self.delete_edge(e);
                 }
             }
         }
@@ -726,7 +788,7 @@ impl<'a> Graph<'a> {
             return Ok(());
         }
         let slots = self.named_net_slots(&b.nets, old_nets, look_for_misses);
-        let mut want: HashMap<String, usize> = b.touched.iter().map(|&v| (self.vname(v), v)).collect();
+        let mut want: HashMap<String, usize> = b.touched.iter().filter(|&&v| !self.is_free_vertex(v)).map(|&v| (self.vname(v), v)).collect();
         let mut found: Vec<(usize, Option<usize>)> = Vec::with_capacity(want.len());
         let mut buf = String::new();
         for n in slots {
@@ -789,8 +851,8 @@ impl<'a> Graph<'a> {
     /// order of each vertex's edge lists: the same vertices by name (pin, instance and port, driver,
     /// cell, net), each with the same edges in and out (from, to, kind, delay rows). `None`: equal.
     pub fn differs_from_build(&self, fresh: &Graph<'_>) -> Option<String> {
-        if self.vertices.len() != fresh.vertices.len() {
-            return Some(format!("{} vertices, a fresh build {}", self.vertices.len(), fresh.vertices.len()));
+        if self.live_vertices() != fresh.live_vertices() {
+            return Some(format!("{} vertices, a fresh build {}", self.live_vertices(), fresh.live_vertices()));
         }
         // by name and side: a bidirect pin is two vertices of one name, its driver and its load
         let fix: HashMap<(String, bool), usize> = fresh.vertices.iter().enumerate().map(|(i, v)| ((fresh.vname(i), v.is_driver), i)).collect();
@@ -809,7 +871,7 @@ impl<'a> Graph<'a> {
             l.sort();
             l
         };
-        for (v, x) in self.vertices.iter().enumerate() {
+        for (v, x) in self.vertices.iter().enumerate().filter(|&(v, _)| !self.is_free_vertex(v)) {
             let name = self.vname(v);
             let Some(&w) = fix.get(&(name.clone(), x.is_driver)) else { return Some(format!("{name}: no vertex in a fresh build")) };
             if pin(self, v) != pin(fresh, w) {
@@ -822,8 +884,8 @@ impl<'a> Graph<'a> {
                 return Some(format!("{}: out edges {:?}, a fresh build {:?}", name, edges(self, &self.out_edges[v]), edges(fresh, &fresh.out_edges[w])));
             }
         }
-        if self.edges.len() != fresh.edges.len() {
-            return Some(format!("{} edges, a fresh build {}", self.edges.len(), fresh.edges.len()));
+        if self.live_edges() != fresh.live_edges() {
+            return Some(format!("{} edges, a fresh build {}", self.live_edges(), fresh.live_edges()));
         }
         None
     }
@@ -1238,16 +1300,190 @@ mod tests {
         assert!(matches!(g.apply_edits(&[], Arc::new(nl), None), Err(NotInPlace::Netlist(_))));
     }
 
-    /// Rule: an edit that leaves an edge id free (a load disconnected and never reconnected) is not
-    /// kept in place — the ids would no longer be the table's — and the caller builds again.
+    /// A chain of four buffers, in1 → b1 → b2 → b3 → b4 → out1, and the events of one removed, in the
+    /// order the traced reference reports them.
+    fn buffers() -> Netlist {
+        let pin = |i: usize, p: &str| Conn::Inst(i, p.into());
+        Netlist {
+            insts: (1..=4).map(|i| crate::netlist::inst(format!("b{i}"), "buf")).collect(),
+            ports: vec![("in1".into(), PortDir::Input), ("out1".into(), PortDir::Output)],
+            nets: vec![
+                Net { name: "in1".into(), pins: vec![pin(0, "A"), Conn::Port(0)] }.into(),
+                Net { name: "n1".into(), pins: vec![pin(0, "Y"), pin(1, "A")] }.into(),
+                Net { name: "n2".into(), pins: vec![pin(1, "Y"), pin(2, "A")] }.into(),
+                Net { name: "n3".into(), pins: vec![pin(2, "Y"), pin(3, "A")] }.into(),
+                Net { name: "out1".into(), pins: vec![pin(3, "Y"), Conn::Port(1)] }.into(),
+            ],
+        }
+    }
+
+    fn removal(b: &str, from: &str, net: &str, load: &str) -> Vec<String> {
+        vec![
+            format!("iterm_disconnect|{b}/A|in1|{from},{b}/A"),
+            format!("iterm_disconnect|{b}/Y|{net}|{b}/Y,{load}"),
+            format!("iterm_disconnect|{load}|{net}|{load}"),
+            format!("iterm_connect|{load}|in1|{from},{load}"),
+            format!("net_destroy|{net}|"),
+            format!("iterm_destroy|{b}/VSS|"),
+            format!("iterm_destroy|{b}/VDD|"),
+            format!("iterm_destroy|{b}/Y|"),
+            format!("iterm_destroy|{b}/A|"),
+            format!("inst_destroy|{b}"),
+        ]
+    }
+
+    /// `b1` and `b2` removed (two batches, as two commands), the netlist keeping their slots empty.
+    fn two_removed<'l>(libs: &'l [Library]) -> (Graph<'l>, Netlist) {
+        let mut g = Graph::build_shared(libs, Arc::new(buffers()), None).unwrap();
+        let mut nl = buffers();
+        for (k, (b, net, load)) in [("b1", "n1", "b2/A"), ("b2", "n2", "b3/A")].into_iter().enumerate() {
+            nl.insts[k] = crate::netlist::inst("", "");
+            nl.nets[k + 1] = Net::default().into();
+            Arc::make_mut(&mut nl.nets[0]).pins = vec![Conn::Inst(k + 1, "A".into()), Conn::Port(0)];
+            g.apply_edits_held(&removal(b, "in1", net, load), &nl, &SlotDelta { insts: vec![k], nets: vec![0, k + 1] }, None).unwrap();
+        }
+        (g, nl)
+    }
+
+    /// Rule (the reference's object tables: `destroy` puts an id at the head of the free list, `make`
+    /// takes the head, and the list lives as long as the graph): a removed buffer's output vertex is
+    /// freed before its input's, its arc with the output's; a buffer made by a LATER command takes
+    /// the last freed ids. Ids as a traced reference run printed them for this design and these
+    /// commands (less one: its ids start at 1).
     #[test]
-    fn a_free_edge_id_left_at_the_end_is_refused() {
+    fn a_buffer_made_after_removals_takes_the_last_freed_ids() {
+        let libs = libs();
+        let (mut g, mut nl) = two_removed(&libs);
+        assert_eq!((g.free_vertices.as_slice(), g.free_edges.as_slice()), (&[3, 2, 5, 4][..], &[4, 0, 5, 1][..]));
+        assert_eq!((g.live_vertices(), g.live_edges()), (6, 5));
+        nl.insts.push(crate::netlist::inst("nb1", "buf"));
+        Arc::make_mut(&mut nl.nets[3]).pins = vec![Conn::Inst(2, "Y".into()), Conn::Inst(4, "A".into())];
+        nl.nets.push(Net { name: "nn".into(), pins: vec![Conn::Inst(4, "Y".into()), Conn::Inst(3, "A".into())] }.into());
+        let ev = ["inst_create|nb1|buf", "net_create|nn", "iterm_connect|nb1/A|n3|b3/Y,b4/A,nb1/A", "iterm_disconnect|b4/A|n3|b3/Y,b4/A,nb1/A", "iterm_connect|b4/A|nn|b4/A", "iterm_connect|nb1/Y|nn|b4/A,nb1/Y"].map(String::from);
+        g.apply_edits_held(&ev, &nl, &SlotDelta { insts: vec![4], nets: vec![3, 5] }, None).unwrap();
+        let at = |n: &str| g.index()[n];
+        assert_eq!((at("nb1/A"), at("nb1/Y")), (4, 5), "the last freed vertex id goes to the input, the one before to the output");
+        assert_eq!((edge(&g, "nb1/A", "nb1/Y"), edge(&g, "b3/Y", "nb1/A"), edge(&g, "nb1/Y", "b4/A")), (Some(1), Some(5), Some(7)));
+        assert_eq!((g.free_vertices.as_slice(), g.free_edges.as_slice()), (&[3, 2][..], &[4, 0][..]), "b1's are still free");
+    }
+
+    /// Rule (`deleteVertex` clears the vertex): an id's next pin starts with nothing of the last one's —
+    /// what the graph keeps by vertex id goes with the pin.
+    #[test]
+    fn a_freed_vertex_id_keeps_nothing_of_its_pin() {
+        let libs = libs();
+        let mut g = Graph::build_shared(&libs, Arc::new(buffers()), None).unwrap();
+        let v = g.index()["b1/A"];
+        g.slew[v] = [[3.0; 2]; 2];
+        g.slew_limit.insert(v, 1.0);
+        g.slew_annotated.insert(v, 1.0);
+        g.pin_cap_cell.insert(v, (0, "buf".into()));
+        g.ideal_clock.insert(v);
+        g.ideal_clock_slew.insert(v, [[1.0; 2]; 2]);
+        g.clamped.push(v);
+        g.slew_blocked = Some(Arc::new(HashMap::from([(v, [true; 2])])));
+        let mut nl = buffers();
+        nl.insts[0] = crate::netlist::inst("", "");
+        nl.nets[1] = Net::default().into();
+        Arc::make_mut(&mut nl.nets[0]).pins = vec![Conn::Inst(1, "A".into()), Conn::Port(0)];
+        g.apply_edits_held(&removal("b1", "in1", "n1", "b2/A"), &nl, &SlotDelta { insts: vec![0], nets: vec![0, 1] }, None).unwrap();
+        assert!(g.is_free_vertex(v) && !g.index().contains_key("b1/A"));
+        assert_eq!(g.slew[v], [[0.0; 2]; 2]);
+        assert!(g.slew_limit.is_empty() && g.slew_annotated.is_empty() && g.pin_cap_cell.is_empty() && g.ideal_clock.is_empty() && g.ideal_clock_slew.is_empty() && g.clamped.is_empty());
+        assert!(g.slew_blocked.as_ref().is_some_and(|b| b.is_empty()));
+    }
+
+    /// Rule: a graph with free ids times as a fresh build of the design does — whole passes visit the
+    /// free ids (an input on no net, an edge in no list) and find nothing there.
+    #[test]
+    fn a_graph_with_free_ids_times_as_a_fresh_build() {
+        let libs = libs();
+        let (mut g, nl) = two_removed(&libs);
+        let mut closed = nl.clone();
+        closed.insts.drain(..2);
+        closed.nets.retain(|n| !n.name.is_empty());
+        for n in &mut closed.nets {
+            for c in &mut Arc::make_mut(n).pins {
+                if let Conn::Inst(i, _) = c {
+                    *i -= 2;
+                }
+            }
+        }
+        let mut fresh = Graph::build(&libs, &closed).unwrap();
+        assert_eq!(g.differs_from_build(&fresh), None);
+        let none = HashMap::new();
+        g.find_delays(&none, None).unwrap();
+        fresh.find_delays(&none, None).unwrap();
+        let of = |g: &Graph<'_>| {
+            let l = g.levels().unwrap();
+            let mut s: Vec<String> = g.index().iter().map(|(n, &v)| format!("{n} {:?} {}", g.slew[v], l[v])).collect();
+            s.sort();
+            s
+        };
+        assert_eq!(of(&g), of(&fresh));
+        assert_eq!(of(&g).len(), 6);
+        // a timer's values by name, whole, out of one and into the other, both ways
+        let delays = |g: &Graph<'_>| {
+            let mut d: Vec<String> = (0..g.edges.len()).filter(|&e| !g.is_free_edge(e)).map(|e| format!("{:?} {:?}", crate::incr::IncTimer::edge_key(g, e), g.delay[e])).collect();
+            d.sort();
+            d
+        };
+        let (timed, timed_delays) = (of(&fresh), delays(&fresh));
+        assert!(timed_delays.len() == 5 && timed_delays.iter().any(|d| !d.contains("[[0.0, 0.0], [0.0, 0.0]]")), "{timed_delays:?}");
+        for from_free in [true, false] {
+            let (src, dst) = if from_free { (&g, &mut fresh) } else { (&fresh, &mut g) };
+            let mut t = crate::incr::IncTimer::default();
+            t.export(src);
+            assert_eq!(t.slews_len(), 6, "a value per pin, none for a free id");
+            dst.slew.iter_mut().for_each(|s| *s = [[9.0; 2]; 2]);
+            dst.delay.iter_mut().flatten().for_each(|d| *d = [9.0; 2]);
+            t.import(dst);
+            assert_eq!((of(dst), delays(dst)), (timed.clone(), timed_delays.clone()), "from the one with free ids: {from_free}");
+        }
+    }
+
+    /// Rule (`Sta::deleteNetBefore`: each pin still on the net is disconnected): a net deleted with
+    /// its pins on it takes their wire edges along.
+    #[test]
+    fn a_net_deleted_with_pins_on_it_disconnects_them() {
+        let libs = libs();
+        let mut g = Graph::build_shared(&libs, Arc::new(buffers()), None).unwrap();
+        let mut nl = buffers();
+        nl.nets[2] = Net::default().into();
+        g.apply_edits_held(&["net_destroy|n2|b2/Y,b3/A".to_string()], &nl, &SlotDelta { insts: vec![], nets: vec![2] }, None).unwrap();
+        assert_eq!((edge(&g, "b2/Y", "b3/A"), g.live_edges()), (None, 8));
+        let (y, a) = (g.index()["b2/Y"], g.index()["b3/A"]);
+        assert_eq!((g.vertex_net[y], g.vertex_net[a]), (None, None));
+    }
+
+    /// A held netlist's slot may be emptied only by a deletion the batch reports: one emptied without
+    /// it, or holding another instance, is refused — the vertices name their instance by slot.
+    #[test]
+    fn a_slot_changed_without_a_deletion_is_refused() {
+        let libs = libs();
+        for name in ["", "other"] {
+            let mut g = Graph::build_shared(&libs, Arc::new(buffers()), None).unwrap();
+            let mut nl = buffers();
+            nl.insts[0] = crate::netlist::inst(name, "buf");
+            let r = g.apply_edits_held(&[], &nl, &SlotDelta { insts: vec![0], nets: vec![] }, None);
+            assert_eq!(r, Err(NotInPlace::Netlist("an instance moved".into())), "{name:?}");
+        }
+    }
+
+    /// Rule (`Sta::disconnectPinBefore`: the edge's id goes on the free list and the graph stands): a
+    /// load disconnected and never reconnected leaves its id free for the next edge made.
+    #[test]
+    fn an_edge_id_left_free_by_one_batch_is_taken_by_the_next() {
         let libs = libs();
         let mut g = Graph::build_shared(&libs, Arc::new(chain(false)), None).unwrap();
-        let ev = ["iterm_disconnect|u2/A|n1|u1/Y,u2/A".to_string()];
+        let lost = edge(&g, "u1/Y", "u2/A").unwrap();
         let mut nl = chain(false);
         Arc::make_mut(&mut nl.nets[2]).pins.pop();
-        assert_eq!(g.apply_edits(&ev, Arc::new(nl), None), Err(NotInPlace::Holes(1)));
+        g.apply_edits(&["iterm_disconnect|u2/A|n1|u1/Y,u2/A".to_string()], Arc::new(nl), None).unwrap();
+        assert!(g.is_free_edge(lost) && g.free_edges.as_slice() == [lost]);
+        g.apply_edits(&["iterm_connect|u2/A|n1|u1/Y,u2/A".to_string()], Arc::new(chain(false)), None).unwrap();
+        assert_eq!(edge(&g, "u1/Y", "u2/A"), Some(lost));
+        assert!(g.free_edges.is_empty());
     }
 
     /// Rule (a bidirect pin is two vertices of one name, its driver and its load): the comparison

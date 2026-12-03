@@ -127,7 +127,7 @@ pub fn register_pins(g: &crate::graph::Graph<'_>, data: bool) -> Vec<usize> {
     let reg_clk = |v: usize| {
         g.out_edges[v].iter().any(|&e| match g.edges[e].kind {
             EdgeKind::Gate { set } => matches!(g.arc_set(e, set).role, Role::RegClkToQ | Role::LatchEnToQ),
-            EdgeKind::Wire => false,
+            EdgeKind::Wire | EdgeKind::Free => false,
         })
     };
     let inst_of = |v: usize| match &g.vertices[v].conn {
