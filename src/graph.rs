@@ -1891,11 +1891,7 @@ impl<'a> Graph<'a> {
     /// reaches keeps its slews as made, 0 — e.g. a cell output whose every input is a constant,
     /// where a timed driver would hold the init values (±1e30) no arc replaced.
     fn dcalc_reached(&self, order: &[usize]) -> Vec<bool> {
-        let thru = |e: usize| match self.edges[e].kind {
-            EdgeKind::Gate { set } => !self.is_check(e) && self.arc_set(e, set).role != Role::RegSetClr && !self.bidirect_inst_paths.contains(&e) && !self.disabled_loops.contains(&e),
-            EdgeKind::Wire => !self.bidirect_port_paths.contains(&e),
-            EdgeKind::Free => false,
-        };
+        let thru = |e: usize| self.dcalc_thru(e);
         let levels = |e: usize| self.levelize_thru(e);
         let mut reached = vec![false; self.vertices.len()];
         for &v in order {
@@ -1906,6 +1902,16 @@ impl<'a> Graph<'a> {
                 });
         }
         reached
+    }
+
+    /// `DcalcPred::searchThru`: the delay calculation's search crosses no timing check, disabled
+    /// set/clear arc, disabled loop edge or bidirect instance/port path.
+    pub(crate) fn dcalc_thru(&self, e: usize) -> bool {
+        match self.edges[e].kind {
+            EdgeKind::Gate { set } => !self.is_check(e) && self.arc_set(e, set).role != Role::RegSetClr && !self.bidirect_inst_paths.contains(&e) && !self.disabled_loops.contains(&e),
+            EdgeKind::Wire => !self.bidirect_port_paths.contains(&e),
+            EdgeKind::Free => false,
+        }
     }
 
     /// A load with a slew limit ([`Graph::slew_limit`]): its driver set its slew; before its

@@ -1035,40 +1035,104 @@ pub fn find_delays_scenes(incs: &mut [IncTimer], gs: &mut [Graph<'_>], parasitic
         }
         return Ok(());
     }
-    let indexes: Vec<std::sync::Arc<HashMap<String, usize>>> = gs.iter().map(|g| g.pin_index()).collect();
-    // `seedInvalidDelays`: every scene's invalid vertices (alike: one netlist's edits).
-    let mut seed = BTreeSet::new();
-    for inc in incs.iter_mut() {
-        seed.extend(std::mem::take(&mut inc.invalid_delays));
-        seed.extend(std::mem::take(&mut inc.delay_queue));
+    let mut queue = DelayQueue::seeded(incs, gs);
+    queue.run(incs, gs, parasitics, to_level)?;
+    queue.leave(incs);
+    Ok(())
+}
+
+/// Annotates the max slews of loads in order of level as `repair_design`'s forward pass does:
+/// before each load `Sta::findDelays(load)` brings the delays up to the load's level,
+/// `setAnnotatedSlew` then sets its slew and makes it invalid, and the next `findDelays` re-times
+/// only from there. `at(level, graphs)` is asked once for each of `levels` (ascending), when every
+/// vertex up to it is timed: it annotates its loads of that level and returns their names.
+///
+/// 🔑 Not the same slews as timing the design whole with the annotations in place: a load whose slew
+/// moved within fuzzy equality is not enqueued, so what is past it keeps the values of the
+/// timing before the annotations. The loads annotated at the last level stay invalid, for the
+/// next timing. One queue for all the calls; a load annotated after another of its level has been
+/// timed changes nothing at that level, so one stop per level is the per-load calls.
+pub fn annotate_by_level(incs: &mut [IncTimer], gs: &mut [Graph<'_>], parasitics: &[&HashMap<String, NetParasitics>], levels: &[i32], mut at: impl FnMut(i32, &mut [Graph<'_>]) -> Vec<String>) -> Result<(), String> {
+    if !incs[0].delays_exist {
+        return Err("annotate_by_level: the design is not timed yet".into());
     }
-    // The levels, read while the observer writes the rest of the state.
-    let levels = std::mem::take(&mut incs[0].levels);
-    let level_of = |name: &str| levels.get(name).copied().unwrap_or(0);
-    // The queue by level (`BfsIterator`), names kept sorted within a level.
-    let mut by_level = queue_by_level(&levels, seed);
-    let enqueue = |n: String, q: &mut BTreeMap<i32, BTreeSet<String>>| {
-        q.entry(level_of(&n)).or_default().insert(n);
-    };
-    while let Some((&lvl, _)) = by_level.iter().next() {
-        if to_level.is_some_and(|t| lvl > t) {
-            break;
+    for (inc, g) in incs.iter_mut().zip(gs.iter()) {
+        inc.relevelize(g)?;
+        inc.visited.clear();
+    }
+    let mut queue = DelayQueue::seeded(incs, gs);
+    for &level in levels {
+        queue.run(incs, gs, parasitics, Some(level))?;
+        for name in at(level, gs) {
+            queue.enqueue(&incs[0].levels, name);
         }
-        let names = by_level.remove(&lvl).expect("a level");
-        for name in names {
-            let fanout_names = visit_vertex(incs, gs, &indexes, parasitics, &name, level_of(&name) == 0)?;
-            for n in fanout_names {
-                enqueue(n, &mut by_level);
+    }
+    queue.leave(incs);
+    Ok(())
+}
+
+/// The delay calculation's queue (`BfsIterator`) over every scene: the vertices by level, names
+/// sorted within a level.
+struct DelayQueue {
+    by_level: BTreeMap<i32, BTreeSet<String>>,
+    indexes: Vec<std::sync::Arc<HashMap<String, usize>>>,
+}
+
+impl DelayQueue {
+    /// `seedInvalidDelays`: every scene's invalid vertices (alike: one netlist's edits), and what
+    /// the last pass left queued.
+    fn seeded(incs: &mut [IncTimer], gs: &[Graph<'_>]) -> DelayQueue {
+        let mut seed = BTreeSet::new();
+        for inc in incs.iter_mut() {
+            seed.extend(std::mem::take(&mut inc.invalid_delays));
+            seed.extend(std::mem::take(&mut inc.delay_queue));
+        }
+        DelayQueue { by_level: queue_by_level(&incs[0].levels, seed), indexes: gs.iter().map(|g| g.pin_index()).collect() }
+    }
+
+    fn enqueue(&mut self, levels: &HashMap<Name, i32>, name: String) {
+        self.by_level.entry(levels.get(name.as_str()).copied().unwrap_or(0)).or_default().insert(name);
+    }
+
+    /// The vertices up to `to_level` (all with `None`), then the checks and latch edges they made
+    /// invalid.
+    fn run(&mut self, incs: &mut [IncTimer], gs: &mut [Graph<'_>], parasitics: &[&HashMap<String, NetParasitics>], to_level: Option<i32>) -> Result<(), String> {
+        // The levels, read while the observer writes the rest of the state.
+        let levels = std::mem::take(&mut incs[0].levels);
+        let done = self.visit_to(incs, gs, parasitics, &levels, to_level);
+        incs[0].levels = levels;
+        done?;
+        find_invalid_check_and_latch_delays(incs, gs, parasitics);
+        Ok(())
+    }
+
+    fn visit_to(&mut self, incs: &mut [IncTimer], gs: &mut [Graph<'_>], parasitics: &[&HashMap<String, NetParasitics>], levels: &HashMap<Name, i32>, to_level: Option<i32>) -> Result<(), String> {
+        while let Some((&lvl, _)) = self.by_level.iter().next() {
+            if to_level.is_some_and(|t| lvl > t) {
+                break;
+            }
+            let names = self.by_level.remove(&lvl).expect("a level");
+            for name in names {
+                let is_root = levels.get(name.as_str()).copied().unwrap_or(0) == 0;
+                for n in visit_vertex(incs, gs, &self.indexes, parasitics, &name, is_root)? {
+                    self.enqueue(levels, n);
+                }
             }
         }
+        Ok(())
     }
-    // Vertices above the queried level stay queued.
-    let rest: BTreeSet<String> = by_level.into_values().flatten().collect();
-    for inc in incs.iter_mut() {
-        inc.delay_queue.extend(rest.iter().cloned());
+
+    /// Vertices above the queried level stay queued.
+    fn leave(self, incs: &mut [IncTimer]) {
+        let rest: BTreeSet<String> = self.by_level.into_values().flatten().collect();
+        for inc in incs.iter_mut() {
+            inc.delay_queue.extend(rest.iter().cloned());
+        }
     }
-    incs[0].levels = levels;
-    // Timing checks, after the slews they read.
+}
+
+/// The timing checks and latch D -> Q edges a pass made invalid, after the slews they read.
+fn find_invalid_check_and_latch_delays(incs: &mut [IncTimer], gs: &mut [Graph<'_>], parasitics: &[&HashMap<String, NetParasitics>]) {
     for (inc, g) in incs.iter_mut().zip(gs.iter_mut()) {
         let index = g.pin_index();
         for key in std::mem::take(&mut inc.invalid_check_edges) {
@@ -1093,7 +1157,6 @@ pub fn find_delays_scenes(incs: &mut [IncTimer], gs: &mut [Graph<'_>], parasitic
             }
         }
     }
-    Ok(())
 }
 
 /// One vertex re-timed in every scene, as the queue visits it (`FindVertexDelays::visit`): a root
@@ -1106,12 +1169,14 @@ fn visit_vertex(incs: &mut [IncTimer], gs: &mut [Graph<'_>], indexes: &[std::syn
         let Some(&v) = indexes[k].get(name) else { continue };
         let (inc, g) = (&mut incs[k], &mut gs[k]);
         inc.visited.push(name.to_string());
-        let fanout: Vec<usize> = g.out_edges[v].iter().copied().filter(|&e| !g.is_check(e) && !is_latch_d_to_q(g, e)).map(|e| g.edges[e].to).collect();
+        // `visitFanouts` under `DcalcNonLatchPred`: nothing from a pin held constant (`searchFrom`),
+        // and only the edges the delay search crosses (`searchThru`), latch D -> Q aside.
+        let fanout: Vec<(usize, usize)> = if g.is_constant(v) { Vec::new() } else { g.out_edges[v].iter().copied().filter(|&e| g.dcalc_thru(e) && !is_latch_d_to_q(g, e)).map(|e| (e, g.edges[e].to)).collect() };
         if is_root {
             // `seedRootSlew`, then every fanout.
             g.find_vertex_delays(v, parasitics[k], &indexes[k], None)?;
             inc.export_around(g, v);
-            fanout_names.extend(fanout.iter().map(|&to| g_name(g, to)));
+            fanout_names.extend(fanout.iter().map(|&(_, to)| g_name(g, to)));
         } else if g.vertices[v].is_driver {
             let wires: Vec<usize> = g.out_edges[v].iter().copied().filter(|&e| matches!(g.edges[e].kind, EdgeKind::Wire)).collect();
             let prev_load: Vec<[[f32; 2]; 2]> = wires.iter().map(|&w| g.slew[g.edges[w].to]).collect();
@@ -1141,37 +1206,20 @@ fn visit_vertex(incs: &mut [IncTimer], gs: &mut [Graph<'_>], indexes: &[std::syn
                 let now = g.slew[load];
                 let was = prev_load[j];
                 let differs = (0..2).any(|rf| (0..2).any(|mm| !crate::fuzzy::equal(now[rf][mm], was[rf][mm])));
-                if differs {
+                if differs && fanout.iter().any(|&(e, _)| e == w) {
                     fanout_names.insert(g_name(g, load));
                 }
             }
-            // `visitFanouts` also reaches a GATE fanout of the driver (an output-to-output
-            // arc, a full adder's CON -> SN). `loadSlewChanged` looks its pin up in the load
-            // index map, where `operator[]` inserts it at index 0: its slews are compared
-            // with the previous slews of the net's FIRST load (in the reference's out-edge
-            // order, which follows edit history) — or, with no loads, it is enqueued.
-            for &e in g.out_edges[v].iter().filter(|&&e| matches!(g.edges[e].kind, EdgeKind::Gate { .. }) && !g.is_check(e) && !is_latch_d_to_q(g, e)) {
-                let to = g.edges[e].to;
-                let now = g.slew[to];
-                let verdicts: BTreeSet<bool> = prev_load.iter().map(|was| (0..2).any(|rf| (0..2).any(|mm| !crate::fuzzy::equal(now[rf][mm], was[rf][mm])))).collect();
-                match verdicts.len() {
-                    0 => {
-                        fanout_names.insert(g_name(g, to));
-                    }
-                    1 => {
-                        if verdicts.contains(&true) {
-                            fanout_names.insert(g_name(g, to));
-                        }
-                    }
-                    _ => return Err(format!("{}: whether gate fanout {} is re-timed depends on the first load's previous slew (edit-history order): not modelled", name, g_name(g, to))),
-                }
-            }
+            // `visitFanouts` also reaches a GATE fanout of the driver (an output-to-output arc, a
+            // full adder's CON -> SN): not a load of the net, so `loadSlewChanged` has no previous
+            // slew to compare and it is always enqueued.
+            fanout_names.extend(fanout.iter().filter(|&&(e, _)| matches!(g.edges[e].kind, EdgeKind::Gate { .. })).map(|&(_, to)| g_name(g, to)));
         } else {
             // A load: its slew comes from its driver; checks at it, then every fanout.
             g.find_vertex_delays(v, parasitics[k], &indexes[k], None)?;
             inc.export_around(g, v);
             inc.enqueue_check_edges(g, v);
-            fanout_names.extend(fanout.iter().map(|&to| g_name(g, to)));
+            fanout_names.extend(fanout.iter().map(|&(_, to)| g_name(g, to)));
         }
     }
     Ok(fanout_names)
@@ -1833,7 +1881,7 @@ fn is_latch_d_to_q(g: &Graph<'_>, e: usize) -> bool {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use crate::liberty::Library;
+    use crate::liberty::{Library, MAX};
     use crate::liberty_parse::parse;
     use crate::netlist::{Conn, Net, Netlist, PortDir};
 
@@ -2302,6 +2350,116 @@ mod tests {
         alone.invalid_delays.insert("b1/X".into());
         alone.find_delays(&mut gb, &par, None).unwrap();
         assert_eq!(alone.visited, ["b1/X"], "timed alone, scene b stops at b1");
+    }
+
+    /// `slow`: a 1 ns slew; `flat`: a slew that moves 1.6 ppm over 1 ns of input slew; `steep`: the
+    /// input slew itself; `ha`: an output CON from A and an output SN from CON.
+    fn slew_libs() -> Vec<Library> {
+        let cell = |name: &str, t: &str| format!("cell ({name}) {{ pin (A) {{ direction : input; capacitance : 0.001; }} pin (X) {{ direction : output; function : \"A\"; {} }} }}", arc("A", t));
+        fn arc(from: &str, t: &str) -> String {
+            format!("timing () {{ related_pin : \"{from}\"; timing_sense : positive_unate; cell_rise (s) {{ values ({t}); }} rise_transition (s) {{ values ({t}); }} cell_fall (s) {{ values ({t}); }} fall_transition (s) {{ values ({t}); }} }}")
+        }
+        let ha = format!("cell (ha) {{ pin (A) {{ direction : input; capacitance : 0.001; }} pin (X) {{ direction : output; function : \"A\"; {} }} pin (SN) {{ direction : output; function : \"A\"; {} }} }}", arc("A", "\"0.5, 0.5\""), arc("X", "\"0.0, 1.0\""));
+        let lib = format!(
+            "library (t) {{ time_unit : \"1ns\"; capacitive_load_unit (1, pf); lu_table_template (s) {{ variable_1 : input_net_transition; index_1 (\"0.0, 1.0\"); }} {} {} {} {ha} }}",
+            cell("slow", "\"1.0, 1.0\""),
+            cell("flat", "\"1.0, 1.0000016\""),
+            cell("steep", "\"0.0, 1.0\"")
+        );
+        vec![Library::read(&parse(&lib).unwrap()).unwrap()]
+    }
+
+    fn slew_chain(cells: [&str; 3]) -> Netlist {
+        let mut nl = chain("buf");
+        for (k, (i, c)) in ["b1", "b2", "b3"].into_iter().zip(cells).enumerate() {
+            nl.insts[k] = crate::netlist::inst(i, c);
+        }
+        nl
+    }
+
+    // Rule (RepairDesign::repairDesign's forward pass): the design is timed, then each load over its
+    // limit is annotated and only what that moves is re-timed. b2/A held at 0.5 ns moves b2's output
+    // by 0.8 ppm: equal (`delayEqual`), so b3 is not re-timed and keeps its slew of before — which a
+    // timing of the whole design with the annotation in place does not give.
+    #[test]
+    fn a_load_annotated_after_the_timing_leaves_what_it_moves_within_the_tolerance() {
+        let libs = slew_libs();
+        let nl = slew_chain(["slow", "flat", "steep"]);
+        let par = HashMap::new();
+        let (mut incs, mut gs) = (vec![IncTimer::default()], vec![Graph::build(&libs, &nl).unwrap()]);
+        find_delays_scenes(&mut incs, &mut gs, &[&par], None).unwrap();
+        let at = |g: &Graph<'_>, n: &str| g.index()[n];
+        let (b2a, b3x) = (at(&gs[0], "b2/A"), at(&gs[0], "b3/X"));
+        let before = gs[0].slew[b3x];
+        let level = incs[0].levels["b2/A"];
+        let last = *incs[0].levels.values().max().unwrap();
+        annotate_by_level(&mut incs, &mut gs, &[&par], &[level, last], |l, gs| {
+            if l != level {
+                return vec![];
+            }
+            crate::scenes::annotate_max_slews(gs, Default::default(), &[(0, b2a, b2a, 0.5e-9)]);
+            vec!["b2/A".into()]
+        })
+        .unwrap();
+        assert_eq!(gs[0].slew[b2a][0][MAX], 0.5e-9, "held");
+        assert_eq!(incs[0].visited, ["b2/A", "b2/X"], "b3/A moved within the tolerance: not enqueued");
+        assert_eq!(gs[0].slew[b3x], before, "b3 keeps its slew of before the annotation");
+        let mut whole = Graph::build(&libs, &nl).unwrap();
+        whole.slew_annotated.insert(b2a, 0.5e-9);
+        whole.find_delays(&par, None).unwrap();
+        assert_ne!(whole.slew[b3x][0][MAX], before[0][MAX], "timed whole, b3 follows it");
+        assert!(crate::fuzzy::equal(whole.slew[b3x][0][MAX], before[0][MAX]));
+    }
+
+    // A load annotated at the last level asked for stays invalid: the next timing re-times it.
+    #[test]
+    fn a_load_annotated_at_the_last_level_is_left_for_the_next_timing() {
+        let libs = slew_libs();
+        let nl = slew_chain(["slow", "steep", "steep"]);
+        let par = HashMap::new();
+        let (mut incs, mut gs) = (vec![IncTimer::default()], vec![Graph::build(&libs, &nl).unwrap()]);
+        find_delays_scenes(&mut incs, &mut gs, &[&par], None).unwrap();
+        let (b2a, b2x) = (gs[0].index()["b2/A"], gs[0].index()["b2/X"]);
+        let level = incs[0].levels["b2/A"];
+        let before = gs[0].slew[b2x];
+        annotate_by_level(&mut incs, &mut gs, &[&par], &[level], |_, gs| {
+            crate::scenes::annotate_max_slews(gs, Default::default(), &[(0, b2a, b2a, 0.5e-9)]);
+            vec!["b2/A".into()]
+        })
+        .unwrap();
+        assert!(incs[0].visited.is_empty());
+        assert_eq!(gs[0].slew[b2x], before);
+        find_delays_scenes(&mut incs, &mut gs, &[&par], None).unwrap();
+        assert_eq!(incs[0].visited, ["b2/A", "b2/X", "b3/A", "b3/X", "out"]);
+        assert_ne!(gs[0].slew[b2x], before);
+    }
+
+    // Rule (loadSlewChanged, OpenSTA #560): an output reached through an output-to-output arc is not
+    // a load of the net: always re-timed, also when no load's slew changed.
+    #[test]
+    fn an_output_to_output_fanout_is_always_retimed() {
+        let libs = slew_libs();
+        let nl = slew_chain(["slow", "ha", "steep"]);
+        let par = HashMap::new();
+        let (mut incs, mut gs) = (vec![IncTimer::default()], vec![Graph::build(&libs, &nl).unwrap()]);
+        find_delays_scenes(&mut incs, &mut gs, &[&par], None).unwrap();
+        incs[0].invalid_delays.insert("b2/X".into());
+        find_delays_scenes(&mut incs, &mut gs, &[&par], None).unwrap();
+        assert_eq!(incs[0].visited, ["b2/X", "b2/SN"], "b3/A did not change; b2/SN is visited");
+    }
+
+    // Rule (DcalcPred::searchFrom): the delay search leaves no pin held constant.
+    #[test]
+    fn nothing_past_a_constant_pin_is_retimed() {
+        let libs = slew_libs();
+        let nl = slew_chain(["slow", "steep", "steep"]);
+        let par = HashMap::new();
+        let (mut incs, mut gs) = (vec![IncTimer::default()], vec![Graph::build(&libs, &nl).unwrap()]);
+        find_delays_scenes(&mut incs, &mut gs, &[&par], None).unwrap();
+        gs[0].sdc.constants.insert("b2/A".into(), false);
+        incs[0].invalid_delays.insert("b2/A".into());
+        find_delays_scenes(&mut incs, &mut gs, &[&par], None).unwrap();
+        assert_eq!(incs[0].visited, ["b2/A"]);
     }
 
     // Rule (annotateDelaySlew, tolerance 0): the relative test, not inequality — and the two

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::graph::{Graph, NotInPlace};
-use crate::liberty::{ArcSet, Cell, Library, MAX, MIN};
+use crate::liberty::{ArcSet, Cell, Library, FALL, MAX, MIN, RISE};
 
 /// One per-scene array write of an edit, in the order the edit made it: what each view other
 /// than the editing one replays on its own slews and delays.
@@ -241,6 +241,32 @@ pub fn slew_blocked(g: &Graph<'_>, annotated: &[HashMap<String, f32>], scope: An
             annotated.iter().map(|_| one.clone()).collect()
         }
         AnnotationScope::PerScene => own.into_iter().map(Arc::new).collect(),
+    }
+}
+
+/// `Sta::setAnnotatedSlew(vertex, scene, max, riseFall, value)` for each `(scene, scene vertex, link
+/// vertex, value)`: the scene's max slews are the value and the vertex's bits are set as `scope`
+/// keeps them ([`slew_blocked`]). The bits are one map shared by the scenes' graphs; it is taken
+/// out of them to be written, not copied.
+pub fn annotate_max_slews(gs: &mut [Graph<'_>], scope: AnnotationScope, items: &[(usize, usize, usize, f32)]) {
+    if items.is_empty() {
+        return;
+    }
+    let mut maps: Vec<Arc<HashMap<usize, [bool; 2]>>> = gs.iter_mut().map(|g| g.slew_blocked.take().unwrap_or_default()).collect();
+    if scope == AnnotationScope::PinFold {
+        // one map: the others' handles on it let go
+        maps.truncate(1);
+    }
+    for &(k, vk, v, value) in items {
+        let g = &mut gs[k];
+        g.slew[vk][RISE][MAX] = value;
+        g.slew[vk][FALL][MAX] = value;
+        g.slew_annotated.insert(vk, value);
+        let (slot, bit) = annotation_bit(scope, k, MAX);
+        Arc::make_mut(&mut maps[slot.unwrap_or(0)]).entry(v).or_default()[bit] = true;
+    }
+    for (k, g) in gs.iter_mut().enumerate() {
+        g.slew_blocked = Some(maps[if scope == AnnotationScope::PinFold { 0 } else { k }].clone());
     }
 }
 
