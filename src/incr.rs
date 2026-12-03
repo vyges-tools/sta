@@ -430,6 +430,15 @@ impl IncTimer {
         Ok(())
     }
 
+    /// A copy of this timer with its slews and delays by name, read from the graph `g` that holds
+    /// them: for a check, which must not move them.
+    pub fn copied_out(&self, g: &Graph<'_>) -> IncTimer {
+        assert!(self.held_by.is_none() || self.holds(g), "copied_out: the timer's values are held by another graph");
+        let mut t = IncTimer { held_by: None, ..self.clone() };
+        t.export(g);
+        t
+    }
+
     pub fn import(&self, g: &mut Graph<'_>) {
         if self.held_by.is_some() {
             // the graph holding the values has them; any other must wait for a release
@@ -2239,10 +2248,7 @@ mod tests {
             let closed = compact(nl);
             // the state by name, into a fresh graph and search
             let by_name = |inc: &IncTimer, g: &mut Graph<'_>| {
-                let mut other = IncTimer { held_by: None, ..inc.clone() };
-                let seq = g.state_seq;
-                other.export(g);
-                g.state_seq = seq;
+                let other = inc.copied_out(g);
                 let mut f = Graph::build(&libs, &closed).unwrap();
                 other.import(&mut f);
                 (other, f)

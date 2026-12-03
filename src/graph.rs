@@ -649,7 +649,8 @@ impl<'a> Graph<'a> {
             return None;
         }
         names.clear();
-        if !netlist.insts.iter().all(|i| names.insert(i.0.as_str())) {
+        // a destroyed instance's slot has no name and no cell: it makes nothing, however many there are
+        if !netlist.insts.iter().all(|i| i.0.is_empty() || names.insert(i.0.as_str())) {
             return None;
         }
         let mut templates: HashMap<&str, Option<Template<'a>>> = HashMap::new();
