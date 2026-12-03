@@ -667,7 +667,131 @@ fn is_check_role(r: Role) -> bool {
     r.is_timing_check()
 }
 
+/// A [`Search`] with its graph let go, kept while the graph is edited in place ([`Search::hold`],
+/// [`HeldSearch::resume`]): the reference has one search, whose paths stand until an edit or a visit
+/// changes them.
+pub struct HeldSearch {
+    paths: Vec<Vec<Path>>,
+    vertex_id: Vec<usize>,
+    input_delay: HashMap<String, Vec<usize>>,
+    output_delay: HashMap<String, Vec<usize>>,
+    is_reg_clk: Vec<bool>,
+    internal_from: Vec<bool>,
+    internal_from_break: Vec<bool>,
+    internal_to: Vec<bool>,
+    internal_to_break: Vec<bool>,
+    first_to: crate::sdc::FirstTo,
+    sim: SimEdges,
+    latch_en: HashMap<usize, (usize, usize)>,
+    latch_data: Vec<bool>,
+    clk_network: Vec<bool>,
+    clock_leaf: Vec<bool>,
+    gated: HashMap<usize, (usize, bool)>,
+}
+
+impl HeldSearch {
+    /// The search again over its graph, as `edited` ([`Graph::take_edited`]) left it, and with the
+    /// constraints it was made with: the paths of the vertices edited are empty (the timer gives them
+    /// back, [`crate::incr::IncTimer::import_paths_of`]), everything else stands. `Err`: what was
+    /// edited is more than plain combinational cells off the clock network, so the search is made
+    /// again ([`Search::in_graph_order`]).
+    pub fn resume<'g, 'a>(self, graph: &'g Graph<'a>, sdc: &'g Sdc, edited: &crate::graph::Edited) -> Result<Search<'g, 'a>, &'static str> {
+        let HeldSearch { mut paths, mut vertex_id, input_delay, output_delay, mut is_reg_clk, mut internal_from, mut internal_from_break, mut internal_to, mut internal_to_break, first_to, mut sim, latch_en, mut latch_data, mut clk_network, mut clock_leaf, gated } = self;
+        let before = paths.len();
+        if edited.swapped {
+            return Err("a cell swapped");
+        }
+        if !edited.vertices.is_empty() && sdc.path_delays.iter().any(|pd| pd.is_path_delay()) {
+            return Err("path delays");
+        }
+        // an edge into or out of the clock network moves it
+        if edited.vertices.iter().any(|&v| v < before && clk_network[v]) {
+            return Err("a clock pin edited");
+        }
+        let gate_edges = |v: usize| graph.in_edges[v].iter().chain(graph.out_edges[v].iter()).filter_map(|&e| matches!(graph.edges[e].kind, EdgeKind::Gate { .. }).then_some(e));
+        for &v in &edited.remade {
+            if v < before && (is_reg_clk[v] || latch_data[v] || clock_leaf[v] || gated.contains_key(&v)) {
+                return Err("a register, latch, clock source or clock gate deleted");
+            }
+            if graph.is_free_vertex(v) {
+                continue;
+            }
+            if gate_edges(v).any(|e| !matches!(graph.edges[e].kind, EdgeKind::Gate { set } if graph.arc_set(e, set).role == Role::Combinational)) {
+                return Err("a cell with more than combinational arcs made");
+            }
+            if graph.is_constant(v) || sdc.clocks.iter().any(|c| !c.source.is_empty() && graph.vname_is(v, &c.source)) {
+                return Err("a constant or clock source made");
+            }
+        }
+        let (n, e) = (graph.vertices.len(), graph.edges.len());
+        paths.resize(n, Vec::new());
+        vertex_id.extend(before..n);
+        for flags in [&mut is_reg_clk, &mut internal_from, &mut internal_from_break, &mut internal_to, &mut internal_to_break, &mut latch_data, &mut clk_network, &mut clock_leaf] {
+            flags.resize(n, false);
+        }
+        sim.disabled_cond.resize(e, false);
+        sim.sense.resize(e, SimSense::Unknown);
+        for &v in &edited.vertices {
+            paths[v].clear();
+            // an edge id made again: no instance made has a constant pin, and a wire has no sense
+            if edited.remade.contains(&v) {
+                for &e in graph.in_edges[v].iter().chain(graph.out_edges[v].iter()) {
+                    sim.disabled_cond[e] = false;
+                    sim.sense[e] = SimSense::Unknown;
+                }
+            }
+            for &e in graph.in_edges[v].iter().filter(|&&e| matches!(graph.edges[e].kind, EdgeKind::Wire)) {
+                sim.disabled_cond[e] = false;
+                sim.sense[e] = SimSense::Unknown;
+            }
+        }
+        Ok(Search { graph, sdc, paths, vertex_id, input_delay, output_delay, is_reg_clk, internal_from, internal_from_break, internal_to, internal_to_break, first_to, sim, latch_en, latch_data, clk_network, clock_leaf, clks_only: false, gated })
+    }
+}
+
 impl<'g, 'a> Search<'g, 'a> {
+    /// The search's state with its graph let go ([`HeldSearch`]).
+    pub fn hold(self) -> HeldSearch {
+        let Search { graph: _, sdc: _, paths, vertex_id, input_delay, output_delay, is_reg_clk, internal_from, internal_from_break, internal_to, internal_to_break, first_to, sim, latch_en, latch_data, clk_network, clock_leaf, clks_only: _, gated } = self;
+        HeldSearch { paths, vertex_id, input_delay, output_delay, is_reg_clk, internal_from, internal_from_break, internal_to, internal_to_break, first_to, sim, latch_en, latch_data, clk_network, clock_leaf, gated }
+    }
+
+    /// How this search differs from `fresh`, made over the same design and given the same stored
+    /// paths, by name: the check a held search is held to. `None`: it does not.
+    pub fn differs_from_fresh(&self, fresh: &Search<'_, '_>) -> Option<String> {
+        let (g, f) = (self.graph, fresh.graph);
+        let at = f.pin_index();
+        let crpr = |g: &Graph<'_>, t: &Tag| t.crpr.map(|c| (g.vname(c.vertex), c.rf, c.mm, c.clk_edge));
+        let tag = |g: &Graph<'_>, t: &Tag| format!("{:?}", (t.rf, t.mm, t.clk_edge, t.is_clock, crpr(g, t), &t.states, t.latency, t.segment_start));
+        let path = |g: &Graph<'_>, p: &Path| {
+            let prev = p.prev.map(|q| (g.vname(q.vertex), tag(g, &q.tag), format!("{:?}", crate::incr::IncTimer::edge_key(g, q.edge)), q.arc));
+            format!("{} {:08x} {:08x} {prev:?}", tag(g, &p.tag), p.arrival.to_bits(), p.required.to_bits())
+        };
+        for v in (0..g.vertices.len()).filter(|&v| !g.is_free_vertex(v)) {
+            let name = g.vname(v);
+            let Some(&u) = at.get(&name) else { return Some(format!("{name}: not in the fresh search")) };
+            let flags = |s: &Search<'_, '_>, v: usize| [s.is_reg_clk[v], s.internal_from[v], s.internal_from_break[v], s.internal_to[v], s.internal_to_break[v], s.latch_data[v], s.clk_network[v], s.clock_leaf[v], s.gated.contains_key(&v)];
+            if flags(self, v) != flags(fresh, u) {
+                return Some(format!("{name}: flags {:?}, fresh {:?}", flags(self, v), flags(fresh, u)));
+            }
+            let of = |g: &Graph<'_>, ps: &[Path]| ps.iter().map(|p| path(g, p)).collect::<Vec<_>>();
+            let (ours, theirs) = (of(g, &self.paths[v]), of(f, &fresh.paths[u]));
+            if ours != theirs {
+                return Some(format!("{name}: paths {ours:?}, fresh {theirs:?}"));
+            }
+            // each in-edge's sense and condition under the constants, by key
+            let edges = |s: &Search<'_, '_>, g: &Graph<'_>, v: usize| {
+                let mut e: Vec<String> = g.in_edges[v].iter().map(|&e| format!("{:?} {} {:?} {}", crate::incr::IncTimer::edge_key(g, e), s.sim.disabled_cond[e], s.sim.sense[e], s.latch_en.contains_key(&e))).collect();
+                e.sort();
+                e
+            };
+            if edges(self, g, v) != edges(fresh, f, u) {
+                return Some(format!("{name}: edges under constants"));
+            }
+        }
+        None
+    }
+
     /// Search in the graph's own vertex order — the order vertices were created in: instances in
     /// netlist order (each cell's pins in library order), then the top ports.
     pub fn in_graph_order(graph: &'g Graph<'a>, sdc: &'g Sdc) -> Search<'g, 'a> {

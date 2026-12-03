@@ -372,6 +372,8 @@ impl<'a> Graph<'a> {
                 // its pins are gone already (`deleteInstancePinsBefore`), and the timer's constraints on
                 // it are not the graph's
                 ["inst_destroy", _inst] => {}
+                // `inDbNetPostMerge`: each pin's move was told by its own callbacks
+                ["net_merge", _keep, _gone] => {}
                 // `deleteNetBefore`: each pin still on the net disconnected
                 ["net_destroy", net, pins, ..] => {
                     b.nets.insert(net.to_string());
@@ -588,6 +590,10 @@ impl<'a> Graph<'a> {
         if let Some(ops) = &mut self.array_ops {
             ops.push(crate::scenes::ArrayOp::Vertex(v));
         }
+        if let Some(ed) = &mut self.edited {
+            ed.vertices.insert(v);
+            ed.remade.insert(v);
+        }
         v
     }
 
@@ -612,6 +618,10 @@ impl<'a> Graph<'a> {
         self.forget_vertex(v);
         if let Some(ops) = &mut self.array_ops {
             ops.push(crate::scenes::ArrayOp::DeleteVertex(v));
+        }
+        if let Some(ed) = &mut self.edited {
+            ed.vertices.insert(v);
+            ed.remade.insert(v);
         }
     }
 
@@ -651,6 +661,9 @@ impl<'a> Graph<'a> {
         if let Some(ops) = &mut self.array_ops {
             ops.push(crate::scenes::ArrayOp::Edge(e, rows));
         }
+        if let Some(ed) = &mut self.edited {
+            ed.vertices.extend([from, to]);
+        }
         e
     }
 
@@ -662,6 +675,9 @@ impl<'a> Graph<'a> {
         self.delay[e].clear();
         if let Some(ops) = &mut self.array_ops {
             ops.push(crate::scenes::ArrayOp::DeleteEdge(e));
+        }
+        if let Some(ed) = &mut self.edited {
+            ed.vertices.extend([from, to]);
         }
         super::uniq(&mut self.edges)[e].kind = EdgeKind::Free;
         super::uniq(&mut self.free_edges).push(e);
@@ -745,6 +761,9 @@ impl<'a> Graph<'a> {
         }
         let (fc, tc) = (cell(self.libs, fl, from), cell(self.libs, tl, to));
         b.swap_equiv = crate::incr::equiv_cells_arcs(fc, tc);
+        if let Some(ed) = &mut self.edited {
+            ed.swapped = true;
+        }
         if !b.swap_equiv {
             let out_to_out = |c: &crate::liberty::Cell| c.arc_sets.iter().any(|s| c.port(&s.from).is_some_and(|p| matches!(p.direction, Direction::Output | Direction::Tristate)));
             if out_to_out(fc) || out_to_out(tc) {

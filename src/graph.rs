@@ -71,6 +71,17 @@ impl Vertex {
     }
 }
 
+/// What edits made in place changed ([`Graph::take_edited`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Edited {
+    /// The vertices made or deleted, and both ends of each edge made or deleted.
+    pub vertices: std::collections::BTreeSet<usize>,
+    /// The vertices made or deleted.
+    pub remade: std::collections::BTreeSet<usize>,
+    /// An instance changed its cell.
+    pub swapped: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum EdgeKind {
     /// An arc set of the instance's cell (index into `Cell::arc_sets`).
@@ -243,6 +254,9 @@ pub struct Graph<'a> {
     /// While a scene set edits its structure through this view: each per-scene array write, in
     /// order, for the other views to replay ([`crate::scenes::apply_edits`]).
     pub(crate) array_ops: Option<Vec<crate::scenes::ArrayOp>>,
+    /// What the edits made in place since the last [`Graph::take_edited`] changed, when asked for
+    /// ([`Graph::record_edited`]): what a search held across them reads again.
+    edited: Option<Edited>,
     /// The caller's: how far into its log of netlist edits this graph is ([`Graph::apply_edits`]
     /// brings it on). `None` from a build — not known, so a caller builds again.
     pub edit_seq: Option<usize>,
@@ -902,7 +916,7 @@ impl<'a> Graph<'a> {
                 let _ = index_cache.set(std::sync::Arc::new(map));
             }
         }
-        Some(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Default::default(), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache, arc_cache: None, topo_cache: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
+        Some(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Default::default(), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache, arc_cache: None, topo_cache: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edited: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
     }
 
     /// [`Graph::build_with_pins`] with each pin found by its name.
@@ -1138,7 +1152,7 @@ impl<'a> Graph<'a> {
                 EdgeKind::Free => Vec::new(),
             })
             .collect();
-        Ok(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Arc::new(bidirect_inst_paths), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache: std::sync::OnceLock::new(), arc_cache: None, topo_cache: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
+        Ok(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Arc::new(bidirect_inst_paths), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache: std::sync::OnceLock::new(), arc_cache: None, topo_cache: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edited: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
     }
 
     /// Whether vertex `v` is a top-level port's (an instance's vertex may have no library too:
@@ -1266,6 +1280,7 @@ impl<'a> Graph<'a> {
             free_edges: self.free_edges.clone(),
             scene_sets,
             array_ops: None,
+            edited: None,
             edit_seq: None,
             state_seq: None,
             hold_failed: false,
@@ -1309,6 +1324,7 @@ impl<'a> Graph<'a> {
         self.net_slots = from.net_slots.clone();
         self.free_vertices = from.free_vertices.clone();
         self.free_edges = from.free_edges.clone();
+        self.edited = from.edited.clone();
         // `from` resolved its arcs in its own libraries: this view resolves its own again
         self.arc_cache = None;
         self.topo_cache = None;
@@ -1930,6 +1946,16 @@ impl<'a> Graph<'a> {
     /// Every vertex's index by name, made now: a free id has no name.
     fn name_index(&self) -> HashMap<String, usize> {
         (0..self.vertices.len()).filter(|&i| !self.is_free_vertex(i)).map(|i| (self.vname(i), i)).collect()
+    }
+
+    /// Keep what each edit made in place changes, until [`Graph::take_edited`].
+    pub fn record_edited(&mut self) {
+        self.edited.get_or_insert_default();
+    }
+
+    /// What the edits since the last take changed; recording goes on.
+    pub fn take_edited(&mut self) -> Edited {
+        self.edited.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Is `v` a deleted vertex's id ([`Graph::free_vertices`])? Every vertex of a library cell names

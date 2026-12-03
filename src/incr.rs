@@ -795,6 +795,27 @@ impl IncTimer {
         }
     }
 
+    /// [`IncTimer::import_paths`] for the vertices `vs` alone: a search held while its graph was
+    /// edited ([`crate::search::HeldSearch`]) has every other vertex's already.
+    pub fn import_paths_of(&self, search: &mut Search<'_, '_>, vs: impl IntoIterator<Item = usize>) {
+        let g = search.graph;
+        let index = g.index();
+        for v in vs {
+            search.paths[v].clear();
+            if g.is_free_vertex(v) {
+                continue;
+            }
+            let Some(stored) = self.paths.get(&g.vname(v)) else { continue };
+            search.paths[v] = stored
+                .iter()
+                .filter_map(|sp| {
+                    let prev = sp.prev.as_ref().and_then(|q| Some(Prev { vertex: *index.get(&q.vertex)?, tag: Self::tag(index, &q.tag)?, edge: Self::edge_of_key(g, index, &q.edge)?, arc: q.arc }));
+                    Some(Path { tag: Self::tag(index, &sp.tag)?, arrival: sp.arrival, required: sp.required, prev })
+                })
+                .collect();
+        }
+    }
+
     /// `Search::arrivalsChanged`: a different tag group, or a tag whose arrival differs beyond
     /// fuzzy equality, or whose prev edge, arc or prev path is not the same object.
     fn arrivals_changed(stored: Option<&Vec<SPath>>, new: &[SPath]) -> bool {
@@ -1055,7 +1076,8 @@ pub fn find_arrivals_scenes(incs: &mut [IncTimer], searches: &mut [Search<'_, '_
         seed.extend(std::mem::take(&mut inc.invalid_arrivals));
         seed.extend(std::mem::take(&mut inc.arrival_queue));
     }
-    let levels = incs[0].levels.clone();
+    // read while the visits write the rest of the state (as the delay pass), not copied
+    let levels = std::mem::take(&mut incs[0].levels);
     let mut by_level = queue_by_level(&levels, seed);
     // `findAllArrivals(thru_latches)`: a pass, then the postponed latch outputs visited with their
     // D -> Q fanin, again while any was postponed. A pass to a level leaves them postponed.
@@ -1092,6 +1114,7 @@ pub fn find_arrivals_scenes(incs: &mut [IncTimer], searches: &mut [Search<'_, '_
     for inc in incs.iter_mut() {
         inc.arrival_queue.extend(rest.iter().cloned());
     }
+    incs[0].levels = levels;
     Ok(())
 }
 
@@ -1214,7 +1237,8 @@ pub fn find_requireds_scenes(incs: &mut [IncTimer], searches: &mut [Search<'_, '
         seed.extend(std::mem::take(&mut inc.invalid_requireds));
         seed.extend(std::mem::take(&mut inc.required_queue));
     }
-    let levels = incs[0].levels.clone();
+    // read while the visits write the rest of the state (as the delay pass), not copied
+    let levels = std::mem::take(&mut incs[0].levels);
     let mut by_level = queue_by_level(&levels, seed);
     while let Some((&lvl, _)) = by_level.iter().next_back() {
         if down_to_level.is_some_and(|t| lvl < t) {
@@ -1263,6 +1287,7 @@ pub fn find_requireds_scenes(incs: &mut [IncTimer], searches: &mut [Search<'_, '
     for inc in incs.iter_mut() {
         inc.required_queue.extend(rest.iter().cloned());
     }
+    incs[0].levels = levels;
     Ok(())
 }
 
@@ -2142,6 +2167,131 @@ mod tests {
         assert!(inc.delay_queue.contains("b2/A"));
         inc.find_delays(&mut g, &HashMap::new(), None).unwrap();
         assert_eq!(inc.visited[..2], ["b2/A".to_string(), "b2/X".into()]);
+    }
+
+    /// Rule (the reference has one search over its one graph: a path stands until an edit clears it or
+    /// a visit replaces it): a graph and a search HELD across edits — a buffer removed, then another
+    /// made at the freed ids — hold after each edit, and after each pass limited or whole, what a
+    /// search made again over a fresh build and given every stored path does.
+    #[test]
+    fn a_search_held_across_edits_is_the_one_made_again() {
+        use crate::sdc::{Clock, PortDelay, Sdc};
+        let libs = libs();
+        let cx = EventCtx { libs: &libs, ideal_clock_mode: false };
+        let sdc = Sdc { clocks: vec![Clock::new("clk", 2e-9, "", false)], input_delays: vec![PortDelay::uniform("in", 1e-10)], output_delays: vec![PortDelay::uniform("out", 1e-10)], path_delays: vec![] };
+        let pin = |i: usize, p: &str| Conn::Inst(i, p.to_string());
+        // b2 removed: its slots stay, empty
+        let mut gone = chain("buf");
+        gone.insts[1] = crate::netlist::inst("", "");
+        Arc::make_mut(&mut gone.nets[1]).pins = vec![pin(0, "X"), pin(2, "A")];
+        gone.nets[2] = Net::default().into();
+        let remove = ["iterm_disconnect|b2/A|n1|b1/X,b2/A", "iterm_disconnect|b2/X|n2|b2/X,b3/A", "iterm_disconnect|b3/A|n2|", "iterm_connect|b3/A|n1|b1/X", "net_merge|n1|n2", "net_destroy|n2|", "iterm_destroy|b2/X|", "iterm_destroy|b2/A|", "inst_destroy|b2"];
+        // a buffer made between b3 and out, at b2's vertex ids
+        let mut made = gone.clone();
+        made.insts.push(crate::netlist::inst("b9", "big"));
+        Arc::make_mut(&mut made.nets[3]).pins = vec![pin(2, "X"), pin(3, "A")];
+        made.nets.push(Net { name: "n9".into(), pins: vec![pin(3, "X"), Conn::Port(1)] }.into());
+        let insert = ["inst_create|b9|big", "net_create|n9", "iterm_connect|b9/A|n3|b3/X", "bterm_disconnect|out|n3|b3/X", "iterm_connect|b9/X|n9|b9/X", "bterm_connect|out|n9|b9/X"];
+        // a load left unconnected, and a buffer made past the last id and not connected
+        let mut cut = made.clone();
+        cut.insts.push(crate::netlist::inst("b10", "buf"));
+        Arc::make_mut(&mut cut.nets[3]).pins = vec![pin(2, "X")];
+        let disconnect = ["iterm_disconnect|b9/A|n3|b3/X", "inst_create|b10|buf"];
+        let compact = |nl: &Netlist| {
+            let mut c = nl.clone();
+            c.insts.retain(|i| !i.0.is_empty());
+            c.nets.retain(|n| !n.name.is_empty());
+            let at: Vec<usize> = (0..nl.insts.len()).map(|i| nl.insts[..i].iter().filter(|x| !x.0.is_empty()).count()).collect();
+            for n in &mut c.nets {
+                for p in &mut Arc::make_mut(n).pins {
+                    if let Conn::Inst(i, _) = p {
+                        *i = at[*i];
+                    }
+                }
+            }
+            c
+        };
+        let none = HashMap::new();
+        let mut inc = IncTimer::default();
+        inc.track_netlist(&chain("buf"));
+        let mut g = Graph::build_shared(&libs, Arc::new(chain("buf")), None).unwrap();
+        g.record_edited();
+        inc.find_delays(&mut g, &none, None).unwrap();
+        inc.hold_timed(&mut g).unwrap();
+        let mut s = Search::in_graph_order(&g, &sdc);
+        inc.find_arrivals(&mut s, None).unwrap();
+        inc.find_requireds(&mut s, None).unwrap();
+        assert!(s.paths.iter().all(|p| !p.is_empty()), "every pin is on the one path");
+        let mut held = s.hold();
+        let steps: [(&Netlist, &[&str], crate::graph::SlotDelta, Option<i32>); 3] = [
+            (&gone, &remove, crate::graph::SlotDelta { insts: vec![1], nets: vec![1, 2] }, Some(50)),
+            (&made, &insert, crate::graph::SlotDelta { insts: vec![3], nets: vec![3, 4] }, None),
+            (&cut, &disconnect, crate::graph::SlotDelta { insts: vec![4], nets: vec![3] }, None),
+        ];
+        for (k, (nl, events, slots, to)) in steps.into_iter().enumerate() {
+            let events: Vec<String> = events.iter().map(|e| e.to_string()).collect();
+            g.apply_edits_held(&events, nl, &slots, None).unwrap();
+            for ev in &events {
+                inc.apply_event(&cx, ev).unwrap();
+            }
+            let edited = g.take_edited();
+            assert!(!edited.remade.is_empty());
+            let closed = compact(nl);
+            // the state by name, into a fresh graph and search
+            let by_name = |inc: &IncTimer, g: &mut Graph<'_>| {
+                let mut other = IncTimer { held_by: None, ..inc.clone() };
+                let seq = g.state_seq;
+                other.export(g);
+                g.state_seq = seq;
+                let mut f = Graph::build(&libs, &closed).unwrap();
+                other.import(&mut f);
+                (other, f)
+            };
+            let check = |inc: &IncTimer, s: &Search<'_, '_>, f: &Graph<'_>, when: &str| {
+                let mut fresh = Search::in_graph_order(f, &sdc);
+                inc.import_paths(&mut fresh);
+                assert_eq!(s.differs_from_fresh(&fresh), None, "step {k}, {when}");
+            };
+            let (mut other, mut f) = by_name(&inc, &mut g);
+            inc.relevelize(&g).unwrap();
+            inc.find_delays(&mut g, &none, to).unwrap();
+            let mut s = held.resume(&g, &sdc, &edited).unwrap();
+            inc.import_paths_of(&mut s, edited.vertices.iter().copied());
+            check(&inc, &s, &f, "before a pass");
+            inc.find_arrivals(&mut s, to).unwrap();
+            inc.find_requireds(&mut s, Some(10)).unwrap();
+            check(&inc, &s, &f, "after the passes");
+            // and the timer that was handed a fresh graph and search visits and stores the same
+            other.find_delays(&mut f, &none, to).unwrap();
+            let mut fs = Search::in_graph_order(&f, &sdc);
+            other.import_paths(&mut fs);
+            other.find_arrivals(&mut fs, to).unwrap();
+            other.find_requireds(&mut fs, Some(10)).unwrap();
+            assert!(!inc.arrival_visits.is_empty() && !inc.required_visits.is_empty());
+            assert_eq!((&inc.visited, &inc.arrival_visits, &inc.required_visits), (&other.visited, &other.arrival_visits, &other.required_visits));
+            assert_eq!(inc.paths, other.paths);
+            assert!(!inc.levels.is_empty());
+            assert_eq!(inc.levels, other.levels, "step {k}");
+            assert_eq!(s.vertex_id, (0..g.vertices.len()).collect::<Vec<_>>(), "a vertex's id orders its tags");
+            held = s.hold();
+        }
+    }
+
+    /// A search is not held over an edit that can change more than its paths: a pin of the clock
+    /// network, a swapped cell, a register made.
+    #[test]
+    fn a_held_search_refuses_an_edit_of_the_clock_network() {
+        use crate::graph::Edited;
+        use crate::sdc::{Clock, Sdc};
+        let libs = libs();
+        let nl = chain("buf");
+        let g = Graph::build(&libs, &nl).unwrap();
+        let sdc = Sdc { clocks: vec![Clock::new("clk", 2e-9, "in", false)], input_delays: vec![], output_delays: vec![], path_delays: vec![] };
+        let at = |n: &str| g.index()[n];
+        let try_one = |e: &Edited| Search::in_graph_order(&g, &sdc).hold().resume(&g, &sdc, e).map(|_| ());
+        assert_eq!(try_one(&Edited::default()), Ok(()));
+        assert_eq!(try_one(&Edited { swapped: true, ..Default::default() }), Err("a cell swapped"));
+        assert_eq!(try_one(&Edited { vertices: [at("b2/A")].into(), ..Default::default() }), Err("a clock pin edited"), "the clock reaches every pin of the chain");
     }
 
     // Rule (`connectPinAfter` / `disconnectPinBefore` read the net's drivers at the event): the
