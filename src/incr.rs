@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::graph::{EdgeKind, Graph, NetParasitics};
 use crate::liberty::Role;
 use crate::sdc::States;
-use crate::search::{prev_stands, CrprPath, HeldSearch, Path, Prev, Search, Tag, NO_PATHS};
+use crate::search::{prev_stands, CrprPath, HeldSearch, Path, Prev, Search, Tag, TagData, NO_PATHS};
 
 /// A gate edge by its ends and its arc set (cell, set index); a wire edge by its ends.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -780,7 +780,7 @@ impl IncTimer {
             None => None,
             Some((n, rf, mm, clk_edge)) => Some(CrprPath { vertex: *index.get(n)?, rf: *rf, mm: *mm, clk_edge: *clk_edge }),
         };
-        Some(Tag { rf: t.rf, mm: t.mm, clk_edge: t.clk_edge, is_clock: t.is_clock, crpr, states: t.states, latency: t.latency, segment_start: t.segment_start })
+        Some(Tag::new(TagData { rf: t.rf, mm: t.mm, clk_edge: t.clk_edge, is_clock: t.is_clock, crpr, states: t.states, latency: t.latency, segment_start: t.segment_start }))
     }
 
     fn gen_of(&self, name: &str) -> u64 {

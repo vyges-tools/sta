@@ -43,8 +43,9 @@ pub struct CrprPath {
 /// [`Tag::key`]: transition, min/max, clock edge, is-clock, segment start, CRPR vertex id, states.
 pub(crate) type TagKey = (usize, usize, i64, bool, bool, i64, (u32, u64));
 
+/// What a [`Tag`] says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Tag {
+pub struct TagData {
     pub rf: usize,
     pub mm: usize,
     /// The clock edge (index = its transition: one clock), none for an unclocked path.
@@ -60,6 +61,104 @@ pub struct Tag {
     /// `Tag::isSegmentStart`: an unclocked path seeded at a register clock pin no clock reaches
     /// (it alone launches through the register's clock-to-Q).
     pub segment_start: bool,
+}
+
+/// A path's tag: one of the [`TagData`] held once each, and read through this (`Search::findTag`:
+/// the reference's tags are a set, and a path has an index into it). A design has few tags and
+/// each vertex several paths, every one naming two tags — its own and its fanin path's — so the
+/// tags written out were most of a path. Two tags are equal when they are the same entry.
+///
+/// The set is the process's and entries are never let go, as the reference's are kept until its
+/// search is deleted.
+#[derive(Clone, Copy)]
+pub struct Tag(&'static TagData);
+
+/// The tags' hash: a multiply and rotate per word, for a key read per arc of the search.
+#[derive(Default, Clone, Copy)]
+struct TagHasher(u64);
+
+impl std::hash::Hasher for TagHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(u64::from(*b));
+        }
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+    fn write_isize(&mut self, n: isize) {
+        self.write_u64(n as u64);
+    }
+}
+
+type TagSet = std::collections::HashSet<&'static TagData, std::hash::BuildHasherDefault<TagHasher>>;
+
+impl Tag {
+    /// The tag that says `data`: this thread's copy of the set first (the visitor's `tag_cache_`),
+    /// then the one set under its lock.
+    pub fn new(data: TagData) -> Tag {
+        static TAGS: std::sync::Mutex<Option<TagSet>> = std::sync::Mutex::new(None);
+        thread_local! {
+            static CACHE: std::cell::RefCell<TagSet> = std::cell::RefCell::default();
+        }
+        CACHE.with_borrow_mut(|cache| {
+            if let Some(t) = cache.get(&data) {
+                return Tag(t);
+            }
+            // an insert is all that is done under the lock: a panic elsewhere leaves the set whole
+            let mut tags = TAGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tags = tags.get_or_insert_default();
+            let t: &'static TagData = match tags.get(&data) {
+                Some(t) => t,
+                None => {
+                    let t: &'static TagData = Box::leak(Box::new(data));
+                    tags.insert(t);
+                    t
+                }
+            };
+            cache.insert(t);
+            Tag(t)
+        })
+    }
+}
+
+impl std::ops::Deref for Tag {
+    type Target = TagData;
+    fn deref(&self) -> &TagData {
+        self.0
+    }
+}
+
+impl PartialEq for Tag {
+    fn eq(&self, other: &Tag) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for Tag {}
+
+impl std::hash::Hash for Tag {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::from_ref(self.0).hash(state);
+    }
+}
+
+impl std::fmt::Debug for Tag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 impl Tag {
@@ -1283,7 +1382,7 @@ impl<'g, 'a> Search<'g, 'a> {
     pub fn thru_tag(&self, from: &Tag, e: usize, to_rf: usize) -> Option<Tag> {
         // `thruTag` passes `from_is_clk` false.
         let states = self.mutate_states(from.states, e, false, from.mm)?;
-        Some(Tag { rf: to_rf, states, is_clock: false, segment_start: false, ..*from })
+        Some(Tag::new(TagData { rf: to_rf, states, is_clock: false, segment_start: false, ..**from }))
     }
 
     /// `Path::vertexPath(vertex, tag)`: the path of `v` with exactly this tag.
@@ -1322,7 +1421,7 @@ impl<'g, 'a> Search<'g, 'a> {
                     // `exceptionFromStates` false: a false path from the pin starts nothing.
                     let states = self.sdc.from_states(&self.thru_pin(from_v, false, &self.graph.vname(from_v)), false, mm)?;
                     let states = self.mutate_states(states, e, false, mm)?;
-                    let tag = Tag { rf: arc.to_rf, mm, clk_edge: None, is_clock: false, crpr: None, states, latency: 0, segment_start: false };
+                    let tag = Tag::new(TagData { rf: arc.to_rf, mm, clk_edge: None, is_clock: false, crpr: None, states, latency: 0, segment_start: false });
                     return Some((tag, delay, from.arrival + delay));
                 }
                 if !from.tag.is_clock || from.tag.clk_edge.is_none() {
@@ -1335,7 +1434,7 @@ impl<'g, 'a> Search<'g, 'a> {
                 // the pin is complete there.
                 let states = self.sdc.from_states(&self.thru_pin(from_v, false, &self.graph.vname(from_v)), true, mm)?;
                 let states = self.mutate_states(states, e, false, mm)?;
-                let tag = Tag { rf: arc.to_rf, mm, clk_edge: from.tag.clk_edge, is_clock: false, crpr, states, latency: from.tag.latency, segment_start: false };
+                let tag = Tag::new(TagData { rf: arc.to_rf, mm, clk_edge: from.tag.clk_edge, is_clock: false, crpr, states, latency: from.tag.latency, segment_start: false });
                 // `clkPathArrival`: an IDEAL clock launches at its edge + its latency (no insertion
                 // set), whatever the clock network's delays.
                 let launch = if self.propagated(from.tag.clk_edge.unwrap()) { from.arrival } else { self.ideal_clk_arrival(&from.tag) };
@@ -1369,7 +1468,7 @@ impl<'g, 'a> Search<'g, 'a> {
                 // the one carried (pin before hierarchical pin; no hierarchy here).
                 let edge = from.tag.clk_edge.unwrap();
                 let latency = self.edge_clock(edge).pin_latency(&self.graph.vname(to_v), edge % 2, mm).map_or(from.tag.latency, f32::to_bits);
-                let tag = Tag { rf: arc.to_rf, mm, clk_edge: from.tag.clk_edge, is_clock: to_is_clk, crpr, states, latency, segment_start: false };
+                let tag = Tag::new(TagData { rf: arc.to_rf, mm, clk_edge: from.tag.clk_edge, is_clock: to_is_clk, crpr, states, latency, segment_start: false });
                 Some((tag, delay, from.arrival + delay))
             }
             // `visitFromPath`: a data arc out of an internal `-to` pin is broken (and into an
@@ -1378,7 +1477,7 @@ impl<'g, 'a> Search<'g, 'a> {
             _ => {
                 // A data path keeps its tag, its states mutated.
                 let states = self.mutate_states(from.tag.states, e, false, mm)?;
-                let tag = Tag { rf: arc.to_rf, states, ..from.tag };
+                let tag = Tag::new(TagData { rf: arc.to_rf, states, ..*from.tag });
                 Some((tag, delay, from.arrival + delay))
             }
         }
@@ -1700,7 +1799,7 @@ impl<'g, 'a> Search<'g, 'a> {
                 // `fromUnclkedInputTag`: none when `exceptionFromStates` stops the path.
                 let Some(states) = self.sdc.from_states(&self.thru_pin(v, false, &self.graph.vname(v)), false, mm) else { continue };
                 for rf in [0, 1] {
-                    set_arrival(&mut bldr, Tag { rf, mm, clk_edge: None, is_clock: false, crpr: None, states, latency: 0, segment_start: true }, 0.0);
+                    set_arrival(&mut bldr, Tag::new(TagData { rf, mm, clk_edge: None, is_clock: false, crpr: None, states, latency: 0, segment_start: true }), 0.0);
                 }
             }
         }
@@ -1713,7 +1812,7 @@ impl<'g, 'a> Search<'g, 'a> {
                     continue;
                 }
                 for rf in [0, 1] {
-                    set_arrival(&mut bldr, Tag { rf, mm, clk_edge: None, is_clock: false, crpr: None, states, latency: 0, segment_start: false }, 0.0);
+                    set_arrival(&mut bldr, Tag::new(TagData { rf, mm, clk_edge: None, is_clock: false, crpr: None, states, latency: 0, segment_start: false }), 0.0);
                 }
             }
         }
@@ -1812,7 +1911,7 @@ impl<'g, 'a> Search<'g, 'a> {
                         // (`clockLatency(clk, pin)`, then `clockLatency(clk)`)
                         let clock = &self.sdc.clocks[c];
                         let latency = clock.pin_latency(name, rf, mm).or(clock.latency[rf][mm]).map_or(0, f32::to_bits);
-                        let tag = Tag { rf, mm, clk_edge: Some(edge), is_clock: true, crpr: None, states, latency, segment_start: false };
+                        let tag = Tag::new(TagData { rf, mm, clk_edge: Some(edge), is_clock: true, crpr: None, states, latency, segment_start: false });
                         // `seedClkArrival`: insertion (early/late the path's min/max) + edge time
                         set_arrival(bldr, tag, clock.insertion_of(rf, mm, mm) + self.edge_time(edge));
                     }
@@ -1843,7 +1942,7 @@ impl<'g, 'a> Search<'g, 'a> {
                     // — no tag when a false path from either is complete at the start.
                     let Some(states) = self.sdc.from_states(&self.thru_pin(v, false, &self.graph.vname(v)), true, mm) else { continue };
                     for rf in [0, 1] {
-                        let tag = Tag { rf, mm, clk_edge: Some(edge), is_clock: false, crpr: None, states, latency: 0, segment_start: false };
+                        let tag = Tag::new(TagData { rf, mm, clk_edge: Some(edge), is_clock: false, crpr: None, states, latency: 0, segment_start: false });
                         set_arrival(bldr, tag, clk_arrival + self.sdc.input_delays[d].delay[rf][mm]);
                     }
                 }
@@ -1854,7 +1953,7 @@ impl<'g, 'a> Search<'g, 'a> {
             for mm in [MIN, MAX] {
                 let Some(states) = self.sdc.from_states(&self.thru_pin(v, false, &self.graph.vname(v)), false, mm) else { continue };
                 for rf in [0, 1] {
-                    let tag = Tag { rf, mm, clk_edge: None, is_clock: false, crpr: None, states, latency: 0, segment_start: false };
+                    let tag = Tag::new(TagData { rf, mm, clk_edge: None, is_clock: false, crpr: None, states, latency: 0, segment_start: false });
                     set_arrival(bldr, tag, 0.0);
                 }
             }
@@ -2402,7 +2501,7 @@ impl<'g, 'a> Search<'g, 'a> {
         let crpr = (self.crpr_active() && self.propagated(en_edge)).then_some(CrprPath { vertex: en_v, rf: en.tag.rf, mm: en.tag.mm, clk_edge: en_edge });
         let states = States(self.sdc.exception_from_states(&self.thru_pin(from_v, false, &self.graph.vname(from_v)), false, MAX).0 | self.sdc.exception_from_states(&self.thru_pin(en_v, false, &self.graph.vname(en_v)), true, MAX).0);
         let states = self.mutate_states(states, e, false, MAX)?;
-        let tag = Tag { rf: arc.to_rf, mm: MAX, clk_edge: en.tag.clk_edge, is_clock: false, crpr, states, latency: en.tag.latency, segment_start: false };
+        let tag = Tag::new(TagData { rf: arc.to_rf, mm: MAX, clk_edge: en.tag.clk_edge, is_clock: false, crpr, states, latency: en.tag.latency, segment_start: false });
         Some((tag, delay, adjusted + delay))
     }
 
@@ -4113,5 +4212,42 @@ mod tests {
             }
             assert!(s.slack_of(v("b1/A"), MAX, None) >= INF);
         });
+    }
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+
+    const DATA: TagData = TagData { rf: 0, mm: MAX, clk_edge: Some(1), is_clock: false, crpr: Some(CrprPath { vertex: 7, rf: 0, mm: MAX, clk_edge: 1 }), states: States::NONE, latency: 0, segment_start: false };
+
+    // Rule (`Search::findTag`): one tag per distinct value, whoever asks; equal only to itself.
+    #[test]
+    fn a_tag_is_held_once() {
+        let t = Tag::new(DATA);
+        assert_eq!(t, Tag::new(DATA));
+        assert_eq!(*t, DATA);
+        assert_eq!(std::thread::spawn(|| Tag::new(DATA)).join().unwrap(), t, "another thread's is the same entry");
+        // every field is part of what a tag is
+        let others = [
+            TagData { rf: 1, ..DATA },
+            TagData { mm: MIN, ..DATA },
+            TagData { clk_edge: None, ..DATA },
+            TagData { is_clock: true, ..DATA },
+            TagData { crpr: None, ..DATA },
+            TagData { crpr: DATA.crpr.map(|c| CrprPath { vertex: 8, ..c }), ..DATA },
+            TagData { states: States(1), ..DATA },
+            TagData { latency: 1, ..DATA },
+            TagData { segment_start: true, ..DATA },
+        ];
+        let mut all: std::collections::HashSet<Tag> = others.iter().map(|d| Tag::new(*d)).collect();
+        assert!(all.insert(t) && all.len() == others.len() + 1);
+        assert_eq!(format!("{t:?}"), format!("{DATA:?}"));
+    }
+
+    // A large design stores tens of millions of these (the reference's is 24 bytes).
+    #[test]
+    fn a_path_is_small() {
+        assert!(std::mem::size_of::<Path>() <= 48, "{}", std::mem::size_of::<Path>());
     }
 }
