@@ -147,7 +147,7 @@ pub struct IncTimer {
     /// Vertices whose delays are invalid (`invalid_delays_`) and the delay queue's pending
     /// vertices (`iter_`), by name.
     pub invalid_delays: BTreeSet<String>,
-    pub delay_queue: BTreeSet<String>,
+    pub delay_queue: LevelQueue,
     pub relevelize_from: BTreeSet<String>,
     /// Vertices made since (`makeVertex`: level 0) that `levels` may not hold yet: what the
     /// relevelize that visits only the raised vertices adds at 0.
@@ -170,10 +170,10 @@ pub struct IncTimer {
     pub edge_gen: HashMap<EdgeKey, u64>,
     next_gen: u64,
     /// The arrival and required queues' pending vertices.
-    pub arrival_queue: BTreeSet<String>,
+    pub arrival_queue: LevelQueue,
     /// `pending_arrivals_`: latch outputs postponed to the next full arrival pass.
     pub pending_arrivals: BTreeSet<String>,
-    pub required_queue: BTreeSet<String>,
+    pub required_queue: LevelQueue,
     /// The last arrival / required visits: `(vertex, changed)` (`VYGAV` / `VYGRV`).
     pub arrival_visits: Vec<(String, bool)>,
     pub required_visits: Vec<(String, bool)>,
@@ -654,7 +654,8 @@ impl IncTimer {
         }
         for (v, l) in raised {
             let name = self.name(g, v);
-            self.levels.insert(name, l);
+            let was = self.levels.insert(name.clone(), l).unwrap_or(0);
+            self.level_changed(&name, was, l);
         }
         for name in std::mem::take(&mut self.made) {
             if index.contains_key(&name) && !self.levels.contains_key(name.as_str()) {
@@ -664,11 +665,25 @@ impl IncTimer {
         }
     }
 
+    /// A vertex's level is now `to`: where it is queued, it is queued there.
+    fn level_changed(&mut self, name: &str, from: i32, to: i32) {
+        if from == to {
+            return;
+        }
+        for q in [&mut self.delay_queue, &mut self.arrival_queue, &mut self.required_queue] {
+            if q.remove(from, name) {
+                q.0.entry(to).or_default().insert(name.to_string());
+            }
+        }
+    }
+
     /// [`IncTimer::relevelize`] over every vertex.
     fn relevelize_all(&mut self, g: &Graph<'_>, index: &HashMap<String, usize>) {
         self.made.clear();
         // A new vertex starts at level 0 (`makeVertex`); a deleted one is forgotten.
         let mut level: Vec<i32> = (0..g.vertices.len()).map(|v| g.with_vname(v, |n| self.levels.get(n).copied()).unwrap_or(0)).collect();
+        // Names may repeat here and vanish without an event, so the queues are made again below.
+        let queued = [&mut self.delay_queue, &mut self.arrival_queue, &mut self.required_queue].map(std::mem::take);
         let start = level.clone();
         for name in std::mem::take(&mut self.relevelize_from) {
             let Some(&v) = index.get(&name) else { continue };
@@ -718,6 +733,13 @@ impl IncTimer {
         if self.levels.len() != g.live_vertices() {
             self.levels.retain(|k, _| index.contains_key(&**k));
         }
+        let levels = &self.levels;
+        let [d, a, r] = queued.map(|q| {
+            let mut again = LevelQueue::default();
+            q.0.into_values().flatten().for_each(|n| again.enqueue(levels, n));
+            again
+        });
+        (self.delay_queue, self.arrival_queue, self.required_queue) = (d, a, r);
     }
 
     /// `GraphDelayCalc::findDelays(to_level)` (all levels with `None`), after `relevelize`.
@@ -1000,14 +1022,48 @@ impl IncTimer {
     }
 }
 
-/// The queue's levels: each name at its level (scene 0's levels; every scene's are alike — one
-/// netlist, one levelization).
-fn queue_by_level(levels: &HashMap<Name, i32>, names: impl IntoIterator<Item = String>) -> BTreeMap<i32, BTreeSet<String>> {
-    let mut by_level: BTreeMap<i32, BTreeSet<String>> = BTreeMap::new();
-    for n in names {
-        by_level.entry(levels.get(n.as_str()).copied().unwrap_or(0)).or_default().insert(n);
+/// A level-ordered queue of vertices (`BfsIterator`), by name, names sorted within a level. It
+/// stands between passes as the reference's does: a pass to a level takes only the levels it
+/// visits, and what is above stays where it is. A queued vertex whose level changes is moved
+/// ([`IncTimer::level_changed`]), a deleted one removed (`BfsIterator::remove`). The scenes share
+/// one queue, the first scene's (one netlist, one levelization); the others' stay empty.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LevelQueue(BTreeMap<i32, BTreeSet<String>>);
+
+impl LevelQueue {
+    /// `name` queued at its level (0 when it has none).
+    fn enqueue(&mut self, levels: &HashMap<Name, i32>, name: String) {
+        self.0.entry(levels.get(name.as_str()).copied().unwrap_or(0)).or_default().insert(name);
     }
-    by_level
+
+    fn remove(&mut self, level: i32, name: &str) -> bool {
+        let Some(at) = self.0.get_mut(&level) else { return false };
+        let was = at.remove(name);
+        if at.is_empty() {
+            self.0.remove(&level);
+        }
+        was
+    }
+
+    /// The lowest level's names, unless it is above `to`.
+    fn take_first(&mut self, to: Option<i32>) -> Option<BTreeSet<String>> {
+        let e = self.0.first_entry()?;
+        (!to.is_some_and(|t| *e.key() > t)).then(|| e.remove())
+    }
+
+    /// The highest level's names, unless it is below `down_to`.
+    fn take_last(&mut self, down_to: Option<i32>) -> Option<BTreeSet<String>> {
+        let e = self.0.last_entry()?;
+        (!down_to.is_some_and(|t| *e.key() < t)).then(|| e.remove())
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.values().any(|at| at.contains(name))
+    }
 }
 
 /// `GraphDelayCalc::findDelays(to_level)` over every scene at once, after `relevelize`: ONE
@@ -1074,7 +1130,7 @@ pub fn annotate_by_level(incs: &mut [IncTimer], gs: &mut [Graph<'_>], parasitics
 /// The delay calculation's queue (`BfsIterator`) over every scene: the vertices by level, names
 /// sorted within a level.
 struct DelayQueue {
-    by_level: BTreeMap<i32, BTreeSet<String>>,
+    queue: LevelQueue,
     indexes: Vec<std::sync::Arc<HashMap<String, usize>>>,
 }
 
@@ -1082,16 +1138,17 @@ impl DelayQueue {
     /// `seedInvalidDelays`: every scene's invalid vertices (alike: one netlist's edits), and what
     /// the last pass left queued.
     fn seeded(incs: &mut [IncTimer], gs: &[Graph<'_>]) -> DelayQueue {
-        let mut seed = BTreeSet::new();
-        for inc in incs.iter_mut() {
-            seed.extend(std::mem::take(&mut inc.invalid_delays));
-            seed.extend(std::mem::take(&mut inc.delay_queue));
+        let mut queue = std::mem::take(&mut incs[0].delay_queue);
+        for k in 0..incs.len() {
+            for name in std::mem::take(&mut incs[k].invalid_delays) {
+                queue.enqueue(&incs[0].levels, name);
+            }
         }
-        DelayQueue { by_level: queue_by_level(&incs[0].levels, seed), indexes: gs.iter().map(|g| g.pin_index()).collect() }
+        DelayQueue { queue, indexes: gs.iter().map(|g| g.pin_index()).collect() }
     }
 
     fn enqueue(&mut self, levels: &HashMap<Name, i32>, name: String) {
-        self.by_level.entry(levels.get(name.as_str()).copied().unwrap_or(0)).or_default().insert(name);
+        self.queue.enqueue(levels, name);
     }
 
     /// The vertices up to `to_level` (all with `None`), then the checks and latch edges they made
@@ -1107,11 +1164,7 @@ impl DelayQueue {
     }
 
     fn visit_to(&mut self, incs: &mut [IncTimer], gs: &mut [Graph<'_>], parasitics: &[&HashMap<String, NetParasitics>], levels: &HashMap<Name, i32>, to_level: Option<i32>) -> Result<(), String> {
-        while let Some((&lvl, _)) = self.by_level.iter().next() {
-            if to_level.is_some_and(|t| lvl > t) {
-                break;
-            }
-            let names = self.by_level.remove(&lvl).expect("a level");
+        while let Some(names) = self.queue.take_first(to_level) {
             for name in names {
                 let is_root = levels.get(name.as_str()).copied().unwrap_or(0) == 0;
                 for n in visit_vertex(incs, gs, &self.indexes, parasitics, &name, is_root)? {
@@ -1124,10 +1177,7 @@ impl DelayQueue {
 
     /// Vertices above the queried level stay queued.
     fn leave(self, incs: &mut [IncTimer]) {
-        let rest: BTreeSet<String> = self.by_level.into_values().flatten().collect();
-        for inc in incs.iter_mut() {
-            inc.delay_queue.extend(rest.iter().cloned());
-        }
+        incs[0].delay_queue = self.queue;
     }
 }
 
@@ -1235,8 +1285,9 @@ pub fn find_vertex_delay_scenes(incs: &mut [IncTimer], gs: &mut [Graph<'_>], par
     let indexes: Vec<std::sync::Arc<HashMap<String, usize>>> = gs.iter().map(|g| g.pin_index()).collect();
     let is_root = incs[0].levels.get(name).copied().unwrap_or(0) == 0;
     let fanout = visit_vertex(incs, gs, &indexes, parasitics, name, is_root)?;
-    for inc in incs.iter_mut() {
-        inc.delay_queue.extend(fanout.iter().cloned());
+    let inc = &mut incs[0];
+    for n in fanout {
+        inc.delay_queue.enqueue(&inc.levels, n);
     }
     Ok(())
 }
@@ -1267,22 +1318,19 @@ pub fn find_arrivals_scenes(incs: &mut [IncTimer], searches: &mut [Search<'_, '_
         return Ok(());
     }
     let indexes: Vec<std::sync::Arc<HashMap<String, usize>>> = searches.iter().map(|s| s.graph.pin_index()).collect();
-    let mut seed = BTreeSet::new();
-    for inc in incs.iter_mut() {
-        seed.extend(std::mem::take(&mut inc.invalid_arrivals));
-        seed.extend(std::mem::take(&mut inc.arrival_queue));
-    }
     // read while the visits write the rest of the state (as the delay pass), not copied
     let levels = std::mem::take(&mut incs[0].levels);
-    let mut by_level = queue_by_level(&levels, seed);
+    let mut queue = std::mem::take(&mut incs[0].arrival_queue);
+    for inc in incs.iter_mut() {
+        for name in std::mem::take(&mut inc.invalid_arrivals) {
+            queue.enqueue(&levels, name);
+        }
+    }
     // `findAllArrivals(thru_latches)`: a pass, then the postponed latch outputs visited with their
     // D -> Q fanin, again while any was postponed. A pass to a level leaves them postponed.
     loop {
-        while let Some((&lvl, _)) = by_level.iter().next() {
-            if to_level.is_some_and(|t| lvl > t) {
-                break;
-            }
-            for name in by_level.remove(&lvl).expect("a level") {
+        while let Some(names) = queue.take_first(to_level) {
+            for name in names {
                 // `ArrivalVisitor::visit(vertex)`: a latch output is postponed.
                 if indexes[0].get(&name).is_some_and(|&v| searches[0].is_latch_output(v)) {
                     for inc in incs.iter_mut() {
@@ -1290,7 +1338,7 @@ pub fn find_arrivals_scenes(incs: &mut [IncTimer], searches: &mut [Search<'_, '_
                     }
                     continue;
                 }
-                visit_arrivals(incs, searches, &indexes, &levels, &mut by_level, &name);
+                visit_arrivals(incs, searches, &indexes, &levels, &mut queue, &name);
             }
         }
         if to_level.is_some() || incs[0].pending_arrivals.is_empty() {
@@ -1303,13 +1351,10 @@ pub fn find_arrivals_scenes(incs: &mut [IncTimer], searches: &mut [Search<'_, '_
         }
         pending.sort_by_key(|n| indexes[0].get(n).map_or(usize::MAX, |&v| searches[0].vertex_id[v]));
         for name in pending {
-            visit_arrivals(incs, searches, &indexes, &levels, &mut by_level, &name);
+            visit_arrivals(incs, searches, &indexes, &levels, &mut queue, &name);
         }
     }
-    let rest: BTreeSet<String> = by_level.into_values().flatten().collect();
-    for inc in incs.iter_mut() {
-        inc.arrival_queue.extend(rest.iter().cloned());
-    }
+    incs[0].arrival_queue = queue;
     incs[0].levels = levels;
     Ok(())
 }
@@ -1321,7 +1366,7 @@ fn arrival_values_on() -> bool {
 
 /// `ArrivalVisitor::visit(vertex, with_latch_edges)` over every scene: the new paths; when they
 /// changed, stored and the fanout enqueued — a latch data pin's latch outputs postponed instead.
-fn visit_arrivals(incs: &mut [IncTimer], searches: &mut [Search<'_, '_>], indexes: &[std::sync::Arc<HashMap<String, usize>>], levels: &HashMap<Name, i32>, by_level: &mut BTreeMap<i32, BTreeSet<String>>, name: &str) {
+fn visit_arrivals(incs: &mut [IncTimer], searches: &mut [Search<'_, '_>], indexes: &[std::sync::Arc<HashMap<String, usize>>], levels: &HashMap<Name, i32>, queue: &mut LevelQueue, name: &str) {
     let name = name.to_string();
     // Every scene's new paths, then the vertex's verdict.
     let mut news: Vec<Option<SceneArrivals>> = Vec::with_capacity(searches.len());
@@ -1421,7 +1466,7 @@ fn visit_arrivals(incs: &mut [IncTimer], searches: &mut [Search<'_, '_>], indexe
         }
     }
     for n in fanout_names {
-        by_level.entry(levels.get(n.as_str()).copied().unwrap_or(0)).or_default().insert(n);
+        queue.enqueue(levels, n);
     }
 }
 
@@ -1444,19 +1489,16 @@ pub fn find_requireds_scenes(incs: &mut [IncTimer], searches: &mut [Search<'_, '
         return Ok(());
     }
     let indexes: Vec<std::sync::Arc<HashMap<String, usize>>> = searches.iter().map(|s| s.graph.pin_index()).collect();
-    let mut seed = BTreeSet::new();
-    for inc in incs.iter_mut() {
-        seed.extend(std::mem::take(&mut inc.invalid_requireds));
-        seed.extend(std::mem::take(&mut inc.required_queue));
-    }
     // read while the visits write the rest of the state (as the delay pass), not copied
     let levels = std::mem::take(&mut incs[0].levels);
-    let mut by_level = queue_by_level(&levels, seed);
-    while let Some((&lvl, _)) = by_level.iter().next_back() {
-        if down_to_level.is_some_and(|t| lvl < t) {
-            break;
+    let mut queue = std::mem::take(&mut incs[0].required_queue);
+    for inc in incs.iter_mut() {
+        for name in std::mem::take(&mut inc.invalid_requireds) {
+            queue.enqueue(&levels, name);
         }
-        for name in by_level.remove(&lvl).expect("a level") {
+    }
+    while let Some(names) = queue.take_last(down_to_level) {
+        for name in names {
             let mut changed = false;
             let mut fanin_names: BTreeSet<String> = BTreeSet::new();
             for k in 0..searches.len() {
@@ -1490,15 +1532,12 @@ pub fn find_requireds_scenes(incs: &mut [IncTimer], searches: &mut [Search<'_, '
             }
             if changed {
                 for n in fanin_names {
-                    by_level.entry(levels.get(n.as_str()).copied().unwrap_or(0)).or_default().insert(n);
+                    queue.enqueue(&levels, n);
                 }
             }
         }
     }
-    let rest: BTreeSet<String> = by_level.into_values().flatten().collect();
-    for inc in incs.iter_mut() {
-        inc.required_queue.extend(rest.iter().cloned());
-    }
+    incs[0].required_queue = queue;
     incs[0].levels = levels;
     Ok(())
 }
@@ -1632,8 +1671,11 @@ impl IncTimer {
         self.paths.remove(v);
         self.cleared.remove(v);
         self.path_gen.remove(v);
-        self.levels.remove(v);
-        for q in [&mut self.invalid_delays, &mut self.delay_queue, &mut self.invalid_arrivals, &mut self.arrival_queue, &mut self.invalid_requireds, &mut self.required_queue, &mut self.relevelize_from, &mut self.made] {
+        let level = self.levels.remove(v).unwrap_or(0);
+        for q in [&mut self.delay_queue, &mut self.arrival_queue, &mut self.required_queue] {
+            q.remove(level, v);
+        }
+        for q in [&mut self.invalid_delays, &mut self.invalid_arrivals, &mut self.invalid_requireds, &mut self.relevelize_from, &mut self.made] {
             q.remove(v);
         }
     }
@@ -1692,7 +1734,8 @@ impl IncTimer {
                 self.made.insert(port.to_string());
             }
             ["bterm_destroy", port, ..] => {
-                self.levels.remove(*port);
+                let was = self.levels.remove(*port).unwrap_or(0);
+                self.level_changed(port, was, 0);
                 self.made.remove(*port);
             }
             ["net_create", ..] | ["net_merge", ..] => {}
@@ -2475,6 +2518,37 @@ mod tests {
 
     // Rule (BfsIterator::visitParallel(level)): a level-limited pass leaves the higher levels
     // queued for the next pass.
+    // `BfsIterator`: the queue stands between passes. A queued vertex whose level changes is out of
+    // its old level (`levelChangedBefore`) and visited at the new one; a deleted one is not visited
+    // (`deleteVertexBefore`).
+    #[test]
+    fn a_queued_vertex_moves_with_its_level_and_leaves_when_deleted() {
+        let mut inc = IncTimer::default();
+        for (n, l) in [("a", 10), ("b", 20), ("c", 20)] {
+            let name = inc.intern(n);
+            inc.levels.insert(name, l);
+            for q in [&mut inc.delay_queue, &mut inc.arrival_queue, &mut inc.required_queue] {
+                q.enqueue(&inc.levels, n.to_string());
+            }
+        }
+        let name = inc.intern("a");
+        inc.levels.insert(name, 30);
+        inc.level_changed("a", 10, 30);
+        inc.level_changed("not queued", 20, 30);
+        inc.delete_vertex("b");
+        let one = |n: &str| Some(BTreeSet::from([n.to_string()]));
+        for q in [&mut inc.delay_queue, &mut inc.arrival_queue] {
+            assert_eq!(q.take_first(Some(19)), None, "nothing is left at the old level");
+            assert_eq!(q.take_first(Some(20)), one("c"));
+            assert_eq!(q.take_first(Some(29)), None, "above the level asked for: it stays");
+            assert_eq!(q.take_first(None), one("a"));
+            assert_eq!(q.take_first(None), None);
+        }
+        assert_eq!(inc.required_queue.take_last(Some(31)), None, "below the level asked for: it stays");
+        assert_eq!(inc.required_queue.take_last(Some(30)), one("a"));
+        assert_eq!(inc.required_queue.take_last(None), one("c"));
+    }
+
     #[test]
     fn a_level_limited_pass_keeps_the_rest_queued() {
         let libs = libs();
