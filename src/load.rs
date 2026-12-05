@@ -565,7 +565,7 @@ pub(crate) fn constraints_mode(s: &vyges_loom::sdc::Sdc, nl: &Netlist, libs: &[L
     if let Some(constant_nets) = constant_nets {
         let (logic, case) = (logic_values(&s.logic_values, nl)?, logic_values(&s.case_values, nl)?);
         let v = crate::sim::simulate(libs, nl, constant_nets, &logic, &case)?;
-        env.constants = v.constants;
+        env.constants = v.constants.into();
         env.sim_transitions = v.transitions;
         notes.extend(v.warnings.into_iter().map(|w| format!("sim: {w}")));
     }

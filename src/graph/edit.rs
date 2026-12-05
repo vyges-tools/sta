@@ -586,6 +586,8 @@ impl<'a> Graph<'a> {
                 self.vertices.len() - 1
             }
         };
+        // a reused id's tabled constness was the freed pin's
+        self.forget_constant(v);
         if let Some(ops) = &mut self.array_ops {
             ops.push(crate::scenes::ArrayOp::Vertex(v));
         }
@@ -911,6 +913,9 @@ impl<'a> Graph<'a> {
         }
         if self.live_edges() != fresh.live_edges() {
             return Some(format!("{} edges, a fresh build {}", self.live_edges(), fresh.live_edges()));
+        }
+        if let Some(v) = self.stale_constant_table() {
+            return Some(format!("{}: its tabled constness is not its name's", self.vname(v)));
         }
         if let Some(e) = self.stale_arc_cache() {
             return Some(format!("edge {} -> {}: its cached arc set is not its cell's", self.vname(self.edges[e].from), self.vname(self.edges[e].to)));
@@ -1397,6 +1402,57 @@ mod tests {
         assert_eq!((at("nb1/A"), at("nb1/Y")), (4, 5), "the last freed vertex id goes to the input, the one before to the output");
         assert_eq!((edge(&g, "nb1/A", "nb1/Y"), edge(&g, "b3/Y", "nb1/A"), edge(&g, "nb1/Y", "b4/A")), (Some(1), Some(5), Some(7)));
         assert_eq!((g.free_vertices.as_slice(), g.free_edges.as_slice()), (&[3, 2][..], &[4, 0][..]), "b1's are still free");
+    }
+
+    /// Rule (`Sim::logicValue` is looked up by pin, so what is constant is the map's answer for
+    /// the pin as it is now): the per-vertex table answers only while the constants are the map it
+    /// was made from — an insert, a removal or a new map is answered by name.
+    #[test]
+    fn the_constant_table_follows_the_constants() {
+        let libs = libs();
+        let nl = chain(false);
+        let mut g = Graph::build(&libs, &nl).unwrap();
+        g.sdc.constants.insert("u1/A".into(), false);
+        g.cache_constants();
+        let at = |g: &Graph<'_>, n: &str| g.is_constant(g.index()[n]);
+        assert!(at(&g, "u1/A") && !at(&g, "u2/A"));
+        g.sdc.constants.insert("u2/A".into(), true);
+        assert!(at(&g, "u2/A"), "an insert after the table");
+        g.sdc.constants.remove("u1/A");
+        assert!(!at(&g, "u1/A"), "a removal after the table");
+        g.cache_constants();
+        assert_eq!(g.stale_constant_table(), None);
+        g.sdc.constants = HashMap::from([("u1/B".to_string(), true)]).into();
+        assert!(at(&g, "u1/B") && !at(&g, "u2/A"), "a new map");
+        let kept = g.sdc.constants.clone();
+        g.cache_constants();
+        g.sdc.constants = kept;
+        assert!(at(&g, "u1/B") && !at(&g, "u2/A"), "an equal map put back: by name, still right");
+    }
+
+    /// Rule (`deleteVertex`, then `makeVertex` takes the freed id): a pin made on a freed id is
+    /// constant by its own name, not by the freed pin's.
+    #[test]
+    fn a_reused_vertex_id_is_not_constant_by_the_freed_pin() {
+        let libs = libs();
+        let mut g = Graph::build_shared(&libs, Arc::new(buffers()), None).unwrap();
+        g.sdc.constants = ["b1/A", "b1/Y", "b2/A", "b2/Y"].into_iter().map(|p| (p.to_string(), false)).collect();
+        g.cache_constants();
+        let mut nl = buffers();
+        for (k, (b, net, load)) in [("b1", "n1", "b2/A"), ("b2", "n2", "b3/A")].into_iter().enumerate() {
+            nl.insts[k] = crate::netlist::inst("", "");
+            nl.nets[k + 1] = Net::default().into();
+            Arc::make_mut(&mut nl.nets[0]).pins = vec![Conn::Inst(k + 1, "A".into()), Conn::Port(0)];
+            g.apply_edits_held(&removal(b, "in1", net, load), &nl, &SlotDelta { insts: vec![k], nets: vec![0, k + 1] }, None).unwrap();
+        }
+        nl.insts.push(crate::netlist::inst("nb1", "buf"));
+        Arc::make_mut(&mut nl.nets[3]).pins = vec![Conn::Inst(2, "Y".into()), Conn::Inst(4, "A".into())];
+        nl.nets.push(Net { name: "nn".into(), pins: vec![Conn::Inst(4, "Y".into()), Conn::Inst(3, "A".into())] }.into());
+        let ev = ["inst_create|nb1|buf", "net_create|nn", "iterm_connect|nb1/A|n3|b3/Y,b4/A,nb1/A", "iterm_disconnect|b4/A|n3|b3/Y,b4/A,nb1/A", "iterm_connect|b4/A|nn|b4/A", "iterm_connect|nb1/Y|nn|b4/A,nb1/Y"].map(String::from);
+        g.apply_edits_held(&ev, &nl, &SlotDelta { insts: vec![4], nets: vec![3, 5] }, None).unwrap();
+        let (a, y) = (g.index()["nb1/A"], g.index()["nb1/Y"]);
+        assert!(!g.is_constant(a) && !g.is_constant(y), "nb1 on b2's freed ids is not constant");
+        assert_eq!(g.stale_constant_table(), None);
     }
 
     /// Rule (`deleteVertex` clears the vertex): an id's next pin starts with nothing of the last one's —

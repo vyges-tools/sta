@@ -237,6 +237,10 @@ pub struct Graph<'a> {
     /// Dropped wherever what levelization follows can change: loop breaking, stale arcs (the arc
     /// sets, so the roles), detach/reattach, another scene's view; not consulted while stale arcs are set.
     topo_cache: Option<Arc<Vec<usize>>>,
+    /// Each vertex: 0 not constant, 1 constant, 2 not known (made since: by name), for
+    /// [`Graph::is_constant`], made by [`Graph::cache_constants`] from the constants whose stamp it
+    /// holds; read only while that is still the map's stamp.
+    const_table: Option<(u64, Arc<Vec<u8>>)>,
     /// Each net's slot in [`Graph::netlist`] by name, kept across in-place edits (an edit replaces
     /// nets in their slots or appends them): [`Graph::apply_edits`] finds the nets its edits named
     /// without a pass over every net. Checked by name at each slot read; made again on a miss.
@@ -393,6 +397,72 @@ impl<'p> LoadElmores<'p> {
     }
 }
 
+/// [`SdcEnv::constants`]: the constant pins by name, as a map, with a stamp that changes whenever
+/// the map may have (made, cloned, or borrowed mutably). A graph's per-vertex table of them
+/// ([`Graph::cache_constants`]) is read only while the stamp it was made from is the map's, so an
+/// insert, a removal or a whole new map is never answered from a stale table.
+#[derive(Debug)]
+pub struct Constants {
+    map: HashMap<String, bool>,
+    stamp: u64,
+}
+
+fn next_constants_stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Constants {
+    /// What the map is now: equal stamps, the same map.
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+}
+
+impl Default for Constants {
+    fn default() -> Self {
+        HashMap::new().into()
+    }
+}
+
+impl Clone for Constants {
+    fn clone(&self) -> Self {
+        self.map.clone().into()
+    }
+}
+
+impl PartialEq for Constants {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl From<HashMap<String, bool>> for Constants {
+    fn from(map: HashMap<String, bool>) -> Self {
+        Constants { map, stamp: next_constants_stamp() }
+    }
+}
+
+impl FromIterator<(String, bool)> for Constants {
+    fn from_iter<I: IntoIterator<Item = (String, bool)>>(it: I) -> Self {
+        it.into_iter().collect::<HashMap<_, _>>().into()
+    }
+}
+
+impl std::ops::Deref for Constants {
+    type Target = HashMap<String, bool>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for Constants {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.stamp = next_constants_stamp();
+        &mut self.map
+    }
+}
+
 /// The SDC loads and drives delay calculation reads (`Sdc::connectedCap`, `seedDrvrSlew`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SdcEnv {
@@ -417,7 +487,7 @@ pub struct SdcEnv {
     /// takes no arc FROM one (`DcalcPred::searchFrom`); the search neither leaves nor enters one
     /// (`SearchPred0`), and on an instance with one it disables conditional arcs and arcs by their
     /// sense under the constants (`Sim::findDisabledEdges`).
-    pub constants: HashMap<String, bool>,
+    pub constants: Constants,
     /// The pins a `set_case_analysis rising` / `falling` holds, and what propagates from them, by
     /// name: only that transition (`RISE` / `FALL`) is searched from or to them
     /// (`searchThruSimEdge`).
@@ -917,7 +987,7 @@ impl<'a> Graph<'a> {
                 let _ = index_cache.set(std::sync::Arc::new(map));
             }
         }
-        Some(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Default::default(), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache, arc_cache: None, topo_cache: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edited: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
+        Some(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Default::default(), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache, arc_cache: None, topo_cache: None, const_table: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edited: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
     }
 
     /// [`Graph::build_with_pins`] with each pin found by its name.
@@ -1153,7 +1223,7 @@ impl<'a> Graph<'a> {
                 EdgeKind::Free => Vec::new(),
             })
             .collect();
-        Ok(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Arc::new(bidirect_inst_paths), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache: std::sync::OnceLock::new(), arc_cache: None, topo_cache: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edited: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
+        Ok(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Arc::new(bidirect_inst_paths), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache: std::sync::OnceLock::new(), arc_cache: None, topo_cache: None, const_table: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edited: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
     }
 
     /// Whether vertex `v` is a top-level port's (an instance's vertex may have no library too:
@@ -1336,7 +1406,7 @@ impl<'a> Graph<'a> {
             loops: self.loops.clone(),
             index_cache,
             // another scene's libraries: its own arc sets
-            arc_cache: None, topo_cache: None,
+            arc_cache: None, topo_cache: None, const_table: None,
             net_slots: self.net_slots.clone(),
             free_vertices: self.free_vertices.clone(),
             free_edges: self.free_edges.clone(),
@@ -1368,6 +1438,7 @@ impl<'a> Graph<'a> {
         self.index_cache = std::sync::OnceLock::new();
         self.arc_cache = None;
         self.topo_cache = None;
+        self.const_table = None;
         self.netlist = NetlistRef::Borrowed(NONE.get_or_init(Netlist::default));
     }
 
@@ -1390,6 +1461,7 @@ impl<'a> Graph<'a> {
         // `from` resolved its arcs in its own libraries: this view resolves its own again
         self.arc_cache = None;
         self.topo_cache = None;
+        self.const_table = None;
         self.index_cache = std::sync::OnceLock::new();
         if let Some(ix) = from.index_cache.get() {
             let _ = self.index_cache.set(ix.clone());
@@ -1774,6 +1846,7 @@ impl<'a> Graph<'a> {
         let _time = crate::par::StageTimer::start("find_delays", self.thread_count);
         self.cache_arc_sets();
         self.cache_topo_order();
+        self.cache_constants();
         let order = self.topo_order()?;
         self.clamped.clear();
         // the shared map, not a copy of it
@@ -1985,7 +2058,47 @@ impl<'a> Graph<'a> {
     }
 
     pub fn is_constant(&self, v: usize) -> bool {
+        if let Some((stamp, t)) = &self.const_table {
+            if *stamp == self.sdc.constants.stamp() {
+                match t.get(v) {
+                    Some(0) => return false,
+                    Some(1) => return true,
+                    _ => {}
+                }
+            }
+        }
         self.sdc_at(&self.sdc.constants, v).is_some()
+    }
+
+    /// Each vertex's [`Graph::is_constant`] found by name once, on the graph's threads (the
+    /// reference's `Sim::logicValue` looks a pin up by pointer; ours would build and hash its name at
+    /// every visit). A no-op while the table is the constants' as they are; none without constants.
+    pub fn cache_constants(&mut self) {
+        if self.sdc.constants.is_empty() {
+            self.const_table = None;
+            return;
+        }
+        let stamp = self.sdc.constants.stamp();
+        if self.const_table.as_ref().is_some_and(|(s, t)| *s == stamp && t.len() == self.vertices.len()) {
+            return;
+        }
+        let vs: Vec<usize> = (0..self.vertices.len()).collect();
+        let t = crate::par::map(&vs, self.thread_count, |v| u8::from(self.sdc_at(&self.sdc.constants, v).is_some()));
+        self.const_table = Some((stamp, Arc::new(t)));
+    }
+
+    /// Vertex `v` was made (or its id reused) since the table: [`Graph::is_constant`] finds it by name.
+    pub(crate) fn forget_constant(&mut self, v: usize) {
+        if let Some((_, t)) = &mut self.const_table {
+            if let Some(x) = uniq(t).get_mut(v) {
+                *x = 2;
+            }
+        }
+    }
+
+    /// Every live vertex's tabled answer is its name's: `None`, or the first vertex whose is not.
+    pub fn stale_constant_table(&self) -> Option<usize> {
+        (0..self.vertices.len()).filter(|&v| !self.is_free_vertex(v)).find(|&v| self.is_constant(v) != self.sdc_at(&self.sdc.constants, v).is_some())
     }
 
     /// Every vertex's index by name (the parasitics name their nodes by pin).
