@@ -1189,7 +1189,8 @@ impl<'a> Graph<'a> {
         if self.stale_out_arcs.is_empty() {
             if let (Some(c), EdgeKind::Gate { set: own }) = (&self.arc_cache, &self.edges[e].kind) {
                 if *own == set {
-                    if let Some(a) = c[e] {
+                    // an edge made since the cache, or one an edit changed, has no entry: by name
+                    if let Some(a) = c.get(e).copied().flatten() {
                         return a;
                     }
                 }
@@ -1198,10 +1199,33 @@ impl<'a> Graph<'a> {
         self.arc_set_by_name(e, set)
     }
 
-    /// Every edge's arc set resolved once, on the graph's threads (a no-op when already done or
-    /// while stale arcs are set): what [`Graph::arc_set`] answers from then on.
+    /// Every edge's arc set resolved once, on the graph's threads (a no-op while stale arcs are
+    /// set): what [`Graph::arc_set`] answers from then on. After in-place edits only the entries
+    /// they cleared ([`Graph::forget_arc_set`]) are resolved again: the reference's edge holds its
+    /// arc set (`Edge::timingArcSet`), set when the edge is made, so an edit that leaves an edge
+    /// alone leaves its arcs alone.
     pub fn cache_arc_sets(&mut self) {
-        if !self.stale_out_arcs.is_empty() || self.arc_cache.is_some() {
+        if !self.stale_out_arcs.is_empty() {
+            return;
+        }
+        if let Some(c) = &self.arc_cache {
+            let holes: Vec<usize> = (0..self.edges.len()).filter(|&e| matches!(self.edges[e].kind, EdgeKind::Gate { .. }) && c.get(e).copied().flatten().is_none()).collect();
+            if holes.is_empty() {
+                return;
+            }
+            let sets: Vec<(usize, &'a crate::liberty::ArcSet)> = holes
+                .iter()
+                .map(|&e| match self.edges[e].kind {
+                    EdgeKind::Gate { set } => (e, self.arc_set_by_name(e, set)),
+                    EdgeKind::Wire | EdgeKind::Free => unreachable!("holes are gate edges"),
+                })
+                .collect();
+            let n = self.edges.len();
+            let c = uniq(self.arc_cache.as_mut().expect("checked above"));
+            c.resize(n, None);
+            for (e, a) in sets {
+                c[e] = Some(a);
+            }
             return;
         }
         let t = std::time::Instant::now();
@@ -1212,6 +1236,29 @@ impl<'a> Graph<'a> {
         });
         self.arc_cache = Some(Arc::new(sets));
         crate::par::add_time("arc_cache", t.elapsed().as_secs_f64());
+    }
+
+    /// Edge `e`'s cached arc set no longer holds (made or remade, or its cell swapped): the next
+    /// [`Graph::arc_set`] finds it by name, and the next [`Graph::cache_arc_sets`] caches it again.
+    pub(crate) fn forget_arc_set(&mut self, e: usize) {
+        if let Some(c) = &mut self.arc_cache {
+            if let Some(x) = uniq(c).get_mut(e) {
+                *x = None;
+            }
+        }
+    }
+
+    /// Every cached arc set is the one [`Graph::arc_set_by_name`] finds: `None`, or the first edge
+    /// whose cached set is another.
+    pub fn stale_arc_cache(&self) -> Option<usize> {
+        let c = self.arc_cache.as_ref()?;
+        if !self.stale_out_arcs.is_empty() {
+            return None;
+        }
+        (0..self.edges.len()).find(|&e| match (&self.edges[e].kind, c.get(e).copied().flatten()) {
+            (EdgeKind::Gate { set }, Some(a)) => !std::ptr::eq(a, self.arc_set_by_name(e, *set)),
+            _ => false,
+        })
     }
 
     /// [`Graph::arc_set`] found through the cell's name (and the scene map), uncached.

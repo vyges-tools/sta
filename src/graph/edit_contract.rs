@@ -363,6 +363,8 @@ fn edit_any_batch(answer: Answer) -> Option<(Result<(), NotInPlace>, u8)> {
     let (libs, pins) = any_libs();
     let mut m = any_design();
     let mut g = Graph::build_shared(&libs, Arc::new(m.netlist()), Some(&pins)).ok()?;
+    // arcs cached as a whole pass leaves them: an edit must clear what it changes (differs_from_build)
+    g.cache_arc_sets();
     let mut events = Vec::new();
     let n = 1 + any_below(MAX_EDITS);
     let mut kinds = 0u8;

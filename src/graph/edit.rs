@@ -169,13 +169,12 @@ impl<'a> Graph<'a> {
         self.unusable_unless(done, || began.then(|| NetlistRef::Shared(Arc::new(next.clone()))))
     }
 
-    /// The whole-pass caches (each edge's arc set, the topological order) describe the graph as a
-    /// whole pass found it: an edit makes and frees vertices and edges, so they go with the first
-    /// event. A graph timed whole and then edited in place (the repair's held graphs) would
-    /// otherwise read an arc set by an edge id the cache never had.
+    /// The topological order describes the graph as a whole pass found it: an edit makes and
+    /// frees vertices and edges, so it goes with the first event. The arc-set cache stays: each
+    /// edit clears the entries it changes ([`Graph::forget_arc_set`]: an edge made or remade, the
+    /// in-edges of a swapped instance), as the reference's edges keep their arc sets across edits.
     fn drop_pass_caches(&mut self, events: &[String]) {
         if !events.is_empty() {
-            self.arc_cache = None;
             self.topo_cache = None;
         }
     }
@@ -658,6 +657,8 @@ impl<'a> Graph<'a> {
         };
         super::uniq(&mut self.out_edges)[from].push(e);
         super::uniq(&mut self.in_edges)[to].push(e);
+        // a reused id's cached arcs were the deleted edge's
+        self.forget_arc_set(e);
         if let Some(ops) = &mut self.array_ops {
             ops.push(crate::scenes::ArrayOp::Edge(e, rows));
         }
@@ -779,6 +780,11 @@ impl<'a> Graph<'a> {
         }
         let to_name: Arc<str> = Arc::from(to);
         for &v in &vs {
+            // an edge's arcs are its `to` vertex's cell's: the kept edges into the instance change
+            let into: Vec<usize> = self.in_edges[v].clone();
+            for e in into {
+                self.forget_arc_set(e);
+            }
             let vx = &mut super::uniq(&mut self.vertices)[v];
             vx.lib = Some(tl);
             vx.cell = Some(to_name.clone());
@@ -906,6 +912,9 @@ impl<'a> Graph<'a> {
         if self.live_edges() != fresh.live_edges() {
             return Some(format!("{} edges, a fresh build {}", self.live_edges(), fresh.live_edges()));
         }
+        if let Some(e) = self.stale_arc_cache() {
+            return Some(format!("edge {} -> {}: its cached arc set is not its cell's", self.vname(self.edges[e].from), self.vname(self.edges[e].to)));
+        }
         None
     }
 }
@@ -1016,11 +1025,12 @@ mod tests {
     }
 
     /// Rule (OpenSTA: one graph, timed whole by `findDelays()`, then edited by the network
-    /// callbacks and timed again incrementally): a graph timed whole and edited in place reads
-    /// each edge's arcs as a fresh build of the edited netlist does — its whole-pass caches go with
-    /// the edit (they were made for the edge ids before it) — in both edit paths.
+    /// callbacks and timed again incrementally; each `Edge` holds its `TimingArcSet`, set by
+    /// `makeEdge`): a graph timed whole and edited in place reads each edge's arcs as a fresh build
+    /// of the edited netlist does — the topological order goes with the edit, the arc-set cache
+    /// stays with the edges the edit made cleared — in both edit paths.
     #[test]
-    fn an_edit_after_a_whole_pass_drops_the_pass_caches() {
+    fn an_edit_after_a_whole_pass_keeps_the_arc_cache_and_drops_the_order() {
         let libs = libs();
         let next = Arc::new(chain(true));
         let fresh = Graph::build(&libs, &next).unwrap();
@@ -1034,7 +1044,8 @@ mod tests {
             } else {
                 g.apply_edits(&insertion(), next.clone(), None).unwrap();
             }
-            assert!(g.arc_cache.is_none() && g.topo_cache.is_none(), "the edit let them go");
+            assert!(g.arc_cache.is_some() && g.topo_cache.is_none(), "the edit keeps the arcs, lets the order go");
+            assert_eq!(g.stale_arc_cache(), None, "no cached set is another than its cell's");
             for e in 0..g.edges.len() {
                 if let EdgeKind::Gate { set } = g.edges[e].kind {
                     let _ = g.arc_set(e, set);
@@ -1114,6 +1125,8 @@ mod tests {
         swapped.insts[0] = crate::netlist::inst("u1", "and2x2");
         let ev = ["swap_before|u1|and2|and2x2|A=a=;B=b=;Y=n1=u1/Y", "swap_after|u1|A=a=;B=b=;Y=n1=u1/Y"].map(String::from);
         let mut g = Graph::build_shared(&libs, Arc::new(chain(false)), Some(&pins)).unwrap();
+        // the arcs cached first: the swap must clear the entries of the edges it keeps
+        g.cache_arc_sets();
         let of_u1 = |g: &Graph<'_>| (0..g.vertices.len()).filter_map(|v| g.vname(v).strip_prefix("u1/").map(|p| (p.to_string(), v))).collect::<Vec<_>>();
         let before = of_u1(&g);
         g.apply_edits(&ev, Arc::new(swapped.clone()), Some(&pins)).expect("the swap is made in place");
