@@ -1560,6 +1560,9 @@ impl<'g, 'a> Search<'g, 'a> {
                 return Err(format!("{cmd} without -from / -to, or -from / -to both pins and the clock: not modelled"));
             }
             // A path delay ending at an output delay (`visitOutputDelayEnd1`) is not modelled.
+            // To model it: since OpenSTA `1e3a919` (#585) its target clock delay is the output
+            // delay end's (source insertion unless the delay includes source latency, plus the
+            // ideal `set_clock_latency` unless propagated or network latency is included), not 0.
             if (pd.to_clock && !self.sdc.output_delays.is_empty()) || pd.to_pins.iter().any(|p| self.output_delay.contains_key(p)) {
                 return Err(format!("{cmd} -to an output delay: not modelled"));
             }

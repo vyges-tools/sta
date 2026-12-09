@@ -80,6 +80,9 @@ impl Search<'_, '_> {
     /// worst kept per endpoint, a later path only when strictly less (`MakePathEnds1`), and only
     /// when saveable (slack within `[slack_min, slack_max]`, `PathGroup::saveable`); then sorted
     /// ([`cmp_group_ends`]) and the first `group_path_count` kept (`PathGroup::prune`).
+    /// The reference first screens with the slack WITHOUT CRPR (`slackNoCrpr`), a pure shortcut
+    /// once every end's no-CRPR required is right; since OpenSTA `9602c38` (#595) a path delay
+    /// end's is its required, so the screen is the slack test here.
     pub fn group_path_ends(&self, name: &str, mm: usize, group_path_count: usize, slack_min: f32, slack_max: f32) -> Vec<GroupEnd> {
         let mut endpoints: Vec<usize> = (0..self.graph.vertices.len()).filter(|&v| self.is_endpoint(v)).collect();
         endpoints.sort_by_key(|&v| self.vertex_id[v]);
