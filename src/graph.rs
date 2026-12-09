@@ -30,13 +30,20 @@ use crate::liberty::{Cell, Direction, Library, Model, Role, FALL, MAX, MIN, RISE
 use crate::netlist::{Conn, Netlist, PortDir};
 use crate::parasitics::{reduce_to_pi_elmore, Network, NodePins};
 
-/// Whether delay calculation leaves vertex `v`'s `mm` slews as they are ([`Graph::slew_blocked`]);
-/// by field, so a caller may write the graph's slews while asking.
-fn slew_blocked_by(blocked: &Option<std::sync::Arc<HashMap<usize, [bool; 2]>>>, annotated: &HashMap<usize, f32>, v: usize, mm: usize) -> bool {
-    match blocked {
-        Some(b) => b.get(&v).is_some_and(|x| x[mm]),
-        None => mm == MAX && annotated.contains_key(&v),
+/// One pin's annotated slews, `[rf][min/max]` (`RiseFallMinMax` in the mode's `Sdc`): `None`
+/// where that transition and min/max is not annotated.
+pub type SlewAnnotation = [[Option<f32>; 2]; 2];
+
+/// A [`SlewAnnotation`] of `value` on each of `rfs` × `mms` (the `-rise`/`-fall`, `-min`/`-max` of
+/// `set_assigned_transition`).
+pub fn slew_annotation(rfs: &[usize], mms: &[usize], value: f32) -> SlewAnnotation {
+    let mut a: SlewAnnotation = [[None; 2]; 2];
+    for &rf in rfs {
+        for &mm in mms {
+            a[rf][mm] = Some(value);
+        }
     }
+    a
 }
 
 /// The structure behind `a`, to edit: only where this view is its one holder. A structure shared by
@@ -173,21 +180,18 @@ pub struct Graph<'a> {
     /// Threads the delay calculation and the search run on ([`crate::par`]; 1: serial). Set
     /// with [`Graph::set_thread_count`]. Every result is the same at any count.
     pub thread_count: usize,
-    /// Annotated max slews (`setAnnotatedSlew`): the vertex's max slew on both transitions IS the
-    /// value, whatever the delay calculation finds — applied before its fanout reads it.
-    pub slew_annotated: HashMap<usize, f32>,
-    /// Which of a vertex's slews delay calculation may not overwrite, per min/max
-    /// (`Vertex::slewAnnotated(rf, min_max)`), when the graph is one scene of several. `None`: this
-    /// scene's own max annotations ([`Graph::slew_annotated`]) are the blocked ones.
+    /// The annotated slews of this scene's MODE (`set_assigned_transition`, `setAnnotatedSlew`),
+    /// by vertex, per transition and min/max ([`SlewAnnotation`]). Wherever the delay calculation
+    /// writes an annotated transition's slew it writes the annotation instead
+    /// (`GraphDelayCalc::annotateVertexSlew`), so the value holds whatever is computed.
     ///
-    /// 🔑 The reference keeps ONE set of annotation bits per vertex for every scene: the bit is
-    /// `ap_index * 2 + rf` with any `ap_index > 1` folded to 0 (`Vertex::setSlewAnnotated`), and a
-    /// scene's max index is `scene * 2 + 1`. So a max annotation in the FIRST scene sets the max
-    /// bit (that load's max slew is then kept in EVERY scene), and one in any later scene sets the
-    /// MIN bit (its min slews are kept in every scene, and its own max is not protected at all).
-    /// It looks unintended (the bits predate scenes), but it decides results: transcribed as is
-    /// (asked upstream: parallaxsw/OpenSTA#581).
-    pub slew_blocked: Option<std::sync::Arc<HashMap<usize, [bool; 2]>>>,
+    /// 🔑 The reference (OpenSTA `8682580`, in the b6cfa691 pin) keeps the values in each MODE's
+    /// `Sdc`, keyed by pin, transition and min/max, and every scene of the mode reads them: an
+    /// annotation holds in EVERY scene of its mode and in no scene of another mode; min and max are
+    /// independent. (Before it, one set of per-vertex bits folded every scene past the first onto
+    /// the min bit: parallaxsw/OpenSTA#581, gone.) A graph is one scene: the caller gives each
+    /// scene of a mode the mode's map ([`crate::scenes::set_annotated_slew`]).
+    pub slew_annotated: HashMap<usize, SlewAnnotation>,
     /// The SDC environment the delay calculation reads; empty unless a caller sets it.
     pub sdc: SdcEnv,
     /// Per vertex, the (library, cell) its pin capacitance is read from instead of its own — a
@@ -987,7 +991,7 @@ impl<'a> Graph<'a> {
                 let _ = index_cache.set(std::sync::Arc::new(map));
             }
         }
-        Some(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Default::default(), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache, arc_cache: None, topo_cache: None, const_table: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edited: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
+        Some(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Default::default(), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache, arc_cache: None, topo_cache: None, const_table: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edited: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
     }
 
     /// [`Graph::build_with_pins`] with each pin found by its name.
@@ -1223,7 +1227,7 @@ impl<'a> Graph<'a> {
                 EdgeKind::Free => Vec::new(),
             })
             .collect();
-        Ok(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), slew_blocked: None, sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Arc::new(bidirect_inst_paths), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache: std::sync::OnceLock::new(), arc_cache: None, topo_cache: None, const_table: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edited: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
+        Ok(Graph { libs, netlist: keep, vertices: Arc::new(vertices), edges: Arc::new(edges), in_edges: Arc::new(in_edges), out_edges: Arc::new(out_edges), vertex_net: Arc::new(vertex_net), slew: vec![[[0.0; 2]; 2]; n], delay, slew_limit: HashMap::new(), clamped: Vec::new(), slew_annotated: HashMap::new(), sdc: SdcEnv::default(), pin_cap_cell: HashMap::new(), ideal_clock: std::collections::HashSet::new(), ideal_clock_slew: HashMap::new(), stale_out_arcs: HashMap::new(), bidirect_inst_paths: Arc::new(bidirect_inst_paths), bidirect_port_paths: Arc::new(bidirect_port_paths), disabled_loops: Default::default(), loops: Default::default(), index_cache: std::sync::OnceLock::new(), arc_cache: None, topo_cache: None, const_table: None, net_slots: Default::default(), free_vertices: Default::default(), free_edges: Default::default(), scene_sets: None, array_ops: None, edited: None, edit_seq: None, state_seq: None, hold_failed: false, thread_count: crate::par::default_thread_count() }.with_loops_broken())
     }
 
     /// Whether vertex `v` is a top-level port's (an instance's vertex may have no library too:
@@ -1394,7 +1398,6 @@ impl<'a> Graph<'a> {
             clamped: Vec::new(),
             thread_count: self.thread_count,
             slew_annotated: HashMap::new(),
-            slew_blocked: None,
             sdc: SdcEnv::default(),
             pin_cap_cell: HashMap::new(),
             ideal_clock: std::collections::HashSet::new(),
@@ -1670,7 +1673,8 @@ impl<'a> Graph<'a> {
                             (f64::from(gd), f64::from(ds), None)
                         }
                     };
-                    o.sv[rf][mm] = drvr_slew as f32;
+                    // `findInputArcDelay`: `annotateVertexSlew`
+                    o.sv[rf][mm] = self.vertex_slew_written(v, rf, mm, drvr_slew as f32);
                     let load_delay = gate_delay as f32 - intrinsic;
                     for (i, &w) in wires.iter().enumerate() {
                         let load = self.edges[w].to;
@@ -1683,11 +1687,8 @@ impl<'a> Graph<'a> {
                         };
                         let ll = self.threshold_library(load);
                         threshold_adjust(ll == li, &self.lib_thresholds(li, rf), &self.lib_thresholds(ll, rf), rf == RISE, &mut wire_delay, &mut load_slew);
-                        if !slew_blocked_by(&self.slew_blocked, &self.slew_annotated, load, mm) {
-                            o.ls[o.slot[i]][rf][mm] = load_slew as f32;
-                        } else if let (Some(&a), MAX) = (self.slew_annotated.get(&load), mm) {
-                            o.ls[o.slot[i]][rf][mm] = a;
-                        }
+                        // `annotateLoadDelays` with no merge
+                        o.ls[o.slot[i]][rf][mm] = self.load_slew_annotated(v, load, rf, mm).unwrap_or(load_slew as f32);
                         o.wire_delay[i][rf][mm] = wire_delay as f32 + load_delay;
                     }
                 }
@@ -2034,6 +2035,37 @@ impl<'a> Graph<'a> {
         }
     }
 
+    /// `GraphDelayCalc::annotatedSlew`: vertex `v`'s `rf`/`mm` slew annotated in this scene's mode.
+    pub fn annotated_slew(&self, v: usize, rf: usize, mm: usize) -> Option<f32> {
+        self.slew_annotated.get(&v).and_then(|a| a[rf][mm])
+    }
+
+    /// `GraphDelayCalc::annotateVertexSlew`: what a write of `slew` to `v` writes — its
+    /// annotation, if it has one.
+    fn vertex_slew_written(&self, v: usize, rf: usize, mm: usize, slew: f32) -> f32 {
+        self.annotated_slew(v, rf, mm).unwrap_or(slew)
+    }
+
+    /// `GraphDelayCalc::annotateLoadDelaySlew`'s slew: the load's annotation, else its driver's
+    /// (copied to the load), else `None` — the computed slew is set or merged.
+    fn load_slew_annotated(&self, drvr: usize, load: usize, rf: usize, mm: usize) -> Option<f32> {
+        self.annotated_slew(load, rf, mm).or_else(|| self.annotated_slew(drvr, rf, mm))
+    }
+
+    /// `slew` with `v`'s annotated transitions written over it.
+    fn with_annotation(&self, v: usize, mut slew: [[f32; 2]; 2]) -> [[f32; 2]; 2] {
+        if let Some(a) = self.slew_annotated.get(&v) {
+            for rf in [RISE, FALL] {
+                for mm in [MIN, MAX] {
+                    if let Some(x) = a[rf][mm] {
+                        slew[rf][mm] = x;
+                    }
+                }
+            }
+        }
+        slew
+    }
+
     /// A load with a slew limit ([`Graph::slew_limit`]): its driver set its slew; before its
     /// fanout reads it, an excess on either transition holds BOTH max slews at the limit — the
     /// held slews, `None` when nothing is held (`clamped` takes the vertex).
@@ -2170,9 +2202,6 @@ impl<'a> Graph<'a> {
         self.ideal_clock.remove(&v);
         self.ideal_clock_slew.remove(&v);
         self.clamped.retain(|&x| x != v);
-        if let Some(blocked) = self.slew_blocked.as_mut().filter(|b| b.contains_key(&v)) {
-            Arc::make_mut(blocked).remove(&v);
-        }
     }
 
     /// [`Graph::pin_index`], built once and borrowed.
@@ -2239,18 +2268,13 @@ impl<'a> Graph<'a> {
         if !self.vertices[v].is_driver {
             let mut d = VertexDelays::default();
             if fanin.is_empty() {
-                // A root load's slew is 0.
-                d.slews.push((v, [[0.0; 2]; 2]));
-            } else if let Some(&value) = self.slew_annotated.get(&v) {
-                // Kept only while it is blocked: an annotation the bits do not protect
-                // ([`Graph::slew_blocked`]) was overwritten by its driver, and visiting the load
-                // (`findVertexDelay`) writes no slew.
-                if slew_blocked_by(&self.slew_blocked, &self.slew_annotated, v, MAX) {
-                    let mut s = self.slew[v];
-                    s[RISE][MAX] = value;
-                    s[FALL][MAX] = value;
-                    d.slews.push((v, s));
-                }
+                // A root load's slew is 0 (`seedLoadSlew`: `annotateVertexSlew`, an annotation
+                // stands).
+                d.slews.push((v, self.with_annotation(v, [[0.0; 2]; 2])));
+            } else if self.slew_annotated.contains_key(&v) {
+                // Its annotated slews are the values (`setAnnotatedSlew` wrote them, and every
+                // write of its driver writes them again); the others as its driver left them.
+                d.slews.push((v, self.with_annotation(v, self.slew[v])));
             } else if let Some(s) = self.held_at_limit(v, self.slew[v]) {
                 d.slews.push((v, s));
                 d.clamped = true;
@@ -2268,15 +2292,14 @@ impl<'a> Graph<'a> {
             // An input port (`seedNoDrvrCellSlew` / `seedNoDrvrSlew`): its slew is the
             // `set_input_transition`, else 0; its loads by the input-port delay at that slew
             // over the `parasiticLoad` pi model — a load with no Elmore delay takes the slew.
-            // An ANNOTATED port slew (`setAnnotatedSlew` on the driver vertex) is kept as the
-            // driver's slew and COPIED to every load (`annotateLoadDelays`: "Copy the driver slew
-            // to the load if it is annotated"); the wire delay is still the input-port delay at the
+            // An ANNOTATED port slew (`setAnnotatedSlew` on the driver vertex) is the driver's
+            // slew (`annotateVertexSlew`) and is COPIED to every load not annotated itself
+            // (`annotateLoadDelaySlew`); the wire delay is still the input-port delay at the
             // seeded slew — `default_slew`, 0, without a `set_input_transition`.
-            let annotated = self.slew_annotated.get(&v).copied();
             for rf in [RISE, FALL] {
                 for mm in [MIN, MAX] {
                     let in_slew = self.sdc_at(&self.sdc.input_slew, v).and_then(|s| s[rf][mm]).unwrap_or(0.0);
-                    o.sv[rf][mm] = annotated.unwrap_or(in_slew);
+                    o.sv[rf][mm] = self.vertex_slew_written(v, rf, mm, in_slew);
                     let (_, _, pe) = self.parasitic_load(v, rf, mm, parasitics, index);
                     let elmores = LoadElmores::new(pe.as_ref());
                     for (i, &e) in wires.iter().enumerate() {
@@ -2291,12 +2314,8 @@ impl<'a> Graph<'a> {
                             (wire_delay, load_slew) = dspf_wire_delay_slew(f64::from(in_slew), el, &th);
                         }
                         threshold_adjust(ll == 0, &self.lib_thresholds(0, rf), &self.lib_thresholds(ll, rf), rf == RISE, &mut wire_delay, &mut load_slew);
-                        // A load's own annotation stands (`annotateLoadDelays`), as from a cell driver.
-                        if !slew_blocked_by(&self.slew_blocked, &self.slew_annotated, load, mm) {
-                            o.ls[o.slot[i]][rf][mm] = annotated.unwrap_or(load_slew as f32);
-                        } else if let (Some(&a), MAX) = (self.slew_annotated.get(&load), mm) {
-                            o.ls[o.slot[i]][rf][mm] = a;
-                        }
+                        // A load's own annotation stands, else the port's is copied (no merge).
+                        o.ls[o.slot[i]][rf][mm] = self.load_slew_annotated(v, load, rf, mm).unwrap_or(load_slew as f32);
                         o.wire_delay[i][rf][mm] = wire_delay as f32;
                     }
                 }
@@ -2305,19 +2324,14 @@ impl<'a> Graph<'a> {
         }
         // Driver delays: init, then every arc of every in-edge.
         let drvr_lib = self.vertices[v].lib.expect("an instance driver");
-        // `annotateLoadDelays` merges into a load only where its slew is not annotated: an annotated
-        // load (`setAnnotatedSlew`, max rise and fall) keeps its annotation through its driver's
-        // timing, not just after its own visit.
-        // (`initLoadSlews`: a blocked slew is not reset — [`Graph::slew_blocked`].)
+        // `initLoadSlews` (`annotateVertexSlew`: an annotated load starts at its annotation), then
+        // each arc: an annotated load is SET to its annotation, else to its driver's, else merged
+        // (`annotateLoadDelaySlew`).
         for (i, &e) in wires.iter().enumerate() {
             let load = self.edges[e].to;
-            for mm in [MIN, MAX] {
-                if !slew_blocked_by(&self.slew_blocked, &self.slew_annotated, load, mm) {
-                    o.ls[o.slot[i]][RISE][mm] = INIT[mm];
-                    o.ls[o.slot[i]][FALL][mm] = INIT[mm];
-                } else if let (Some(&a), MAX) = (self.slew_annotated.get(&load), mm) {
-                    o.ls[o.slot[i]][RISE][MAX] = a;
-                    o.ls[o.slot[i]][FALL][MAX] = a;
+            for rf in [RISE, FALL] {
+                for mm in [MIN, MAX] {
+                    o.ls[o.slot[i]][rf][mm] = self.vertex_slew_written(load, rf, mm, INIT[mm]);
                 }
             }
             o.wire_delay[i] = vec![[INIT[MIN], INIT[MAX]]; 2];
@@ -2410,8 +2424,10 @@ impl<'a> Graph<'a> {
                         }
                         let ll = self.threshold_library(load);
                         threshold_adjust(ll == drvr_lib, &self.lib_thresholds(drvr_lib, rf), &self.lib_thresholds(ll, rf), rf == RISE, &mut wire_delay, &mut load_slew);
-                        if worse(mm, load_slew as f32, o.ls[o.slot[i]][rf][mm]) && !slew_blocked_by(&self.slew_blocked, &self.slew_annotated, load, mm) {
-                            o.ls[o.slot[i]][rf][mm] = load_slew as f32;
+                        match self.load_slew_annotated(v, load, rf, mm) {
+                            Some(a) => o.ls[o.slot[i]][rf][mm] = a,
+                            None if worse(mm, load_slew as f32, o.ls[o.slot[i]][rf][mm]) => o.ls[o.slot[i]][rf][mm] = load_slew as f32,
+                            None => {}
                         }
                         if worse(mm, wire_delay as f32, o.wire_delay[i][rf][mm]) {
                             o.wire_delay[i][rf][mm] = wire_delay as f32;
@@ -2423,21 +2439,19 @@ impl<'a> Graph<'a> {
         for rf in [RISE, FALL] {
             if !exists[rf] {
                 for mm in [MIN, MAX] {
-                    // `zeroDrvrSlew`: a transition no arc set is 0 at the driver (an annotation stands).
-                    o.sv[rf][mm] = if !slew_blocked_by(&self.slew_blocked, &self.slew_annotated, v, mm) {
-                        0.0
-                    } else if let (Some(&a), MAX) = (self.slew_annotated.get(&v), mm) {
-                        a
-                    } else {
-                        INIT[mm]
-                    };
+                    // `zeroDrvrSlew` / `zeroUnsetLoadSlews`: a transition no arc set is 0 at the
+                    // driver and its loads (`annotateVertexSlew`: an annotation stands).
+                    o.sv[rf][mm] = self.vertex_slew_written(v, rf, mm, 0.0);
                     for (i, &w) in wires.iter().enumerate() {
                         o.wire_delay[i][rf][mm] = 0.0;
                         let load = self.edges[w].to;
-                        if !slew_blocked_by(&self.slew_blocked, &self.slew_annotated, load, mm) {
-                            o.ls[o.slot[i]][rf][mm] = 0.0;
-                        }
+                        o.ls[o.slot[i]][rf][mm] = self.vertex_slew_written(load, rf, mm, 0.0);
                     }
+                }
+            } else {
+                // `annotateDelaySlew`: an annotated driver is SET to its annotation at every arc
+                for mm in [MIN, MAX] {
+                    o.sv[rf][mm] = self.vertex_slew_written(v, rf, mm, o.sv[rf][mm]);
                 }
             }
         }
@@ -3105,7 +3119,7 @@ mod tests {
         let nl = chain();
         let mut g = Graph::build(&libs, &nl).unwrap();
         let u2a = (0..g.vertices.len()).position(|v| g.vname(v) == "u2/A").unwrap();
-        g.slew_annotated.insert(u2a, 2.0e-9);
+        g.slew_annotated.insert(u2a, slew_annotation(&[RISE, FALL], &[MAX], 2.0e-9));
         g.find_delays(&HashMap::new(), None).unwrap();
         assert_eq!([g.slew[u2a][RISE][MAX], g.slew[u2a][FALL][MAX]], [2.0e-9, 2.0e-9]);
         // `annotateLoadDelays` never merges into it: re-timing the DRIVER alone (as
@@ -3117,48 +3131,45 @@ mod tests {
         assert_eq!(g.slew[u2a][RISE][MIN], 1.000_000_5f32 * 1e-9, "only max is annotated");
         // The same from an input port driving the load (its own path through the port's drive).
         let (a, u1a) = ((0..g.vertices.len()).position(|v| g.vname(v) == "a" && g.vertices[v].is_driver).unwrap(), (0..g.vertices.len()).position(|v| g.vname(v) == "u1/A").unwrap());
-        g.slew_annotated.insert(u1a, 3.0e-9);
+        g.slew_annotated.insert(u1a, slew_annotation(&[RISE, FALL], &[MAX], 3.0e-9));
         g.find_vertex_delays(a, &HashMap::new(), &index, None).unwrap();
         assert_eq!([g.slew[u1a][RISE][MAX], g.slew[u1a][FALL][MAX]], [3.0e-9, 3.0e-9], "kept from a port driver too");
     }
 
-    /// Rule (`Vertex::setSlewAnnotated` / `slewAnnotated(rf, min_max)`): the annotation bits are
-    /// shared by every scene, and a scene past the first folds onto the MIN bit. With scenes
-    /// wc, tc, bc (the reference, `set_assigned_transition -corner <c> -max` on a load, then a
-    /// load change): annotated in wc, the load's MAX slew in tc and bc stays as it was while their
-    /// min slews are re-timed; annotated in bc (or tc), its bc MAX slew is re-timed over the
-    /// annotation and the MIN slews of every scene stay.
+    /// Rules (`GraphDelayCalc::annotateVertexSlew` / `annotateDelaySlew` / `annotateLoadDelaySlew`
+    /// at the b6cfa691 pin, OpenSTA `8682580`): an annotation is kept per transition and min/max,
+    /// and every write site writes it — a MIN annotation holds as a max one does, only on its own
+    /// transition; an annotated DRIVER takes its annotation and every load not annotated itself is
+    /// set to the driver's annotation; a load's own annotation beats its driver's. Observed on the
+    /// reference (nangate45, `set_assigned_transition -min -rise` on a load, then `-max` on its
+    /// driver: the loads take the driver's value, the annotated one keeps its own).
     #[test]
-    fn annotation_bits_are_shared_across_scenes() {
+    fn annotations_hold_per_transition_and_min_max_and_a_driver_annotation_reaches_its_loads() {
         let libs = [Library::read(&crate::liberty_parse::parse(LIB).unwrap()).unwrap()];
         let nl = chain();
         let mut g = Graph::build(&libs, &nl).unwrap();
         g.find_delays(&HashMap::new(), None).unwrap();
-        let u2a = (0..g.vertices.len()).position(|v| g.vname(v) == "u2/A").unwrap();
-        let u1y = (0..g.vertices.len()).position(|v| g.vname(v) == "u1/Y").unwrap();
+        let at = |g: &Graph<'_>, n: &str| (0..g.vertices.len()).position(|v| g.vname(v) == n).unwrap();
+        let (u1y, u2a) = (at(&g, "u1/Y"), at(&g, "u2/A"));
         let timed = g.slew[u2a];
         let index = g.pin_index();
-        let stale = [[7.0e-12, 8.0e-12], [9.0e-12, 6.0e-12]];
-        // A later scene (tc) of a load annotated in the FIRST scene only: the max bit — its max
-        // slews are left as they were, its min slews re-timed.
-        g.slew_blocked = Some(std::sync::Arc::new(HashMap::from([(u2a, [false, true])])));
-        g.slew[u2a] = stale;
+        // a min rise annotation on the load: re-timing its driver keeps it, the rest re-timed
+        g.slew_annotated.insert(u2a, slew_annotation(&[RISE], &[MIN], 4.0e-9));
+        g.slew[u2a] = [[7.0e-12; 2]; 2];
         g.find_vertex_delays(u1y, &HashMap::new(), &index, None).unwrap();
-        assert_eq!([g.slew[u2a][RISE][MAX], g.slew[u2a][FALL][MAX]], [stale[RISE][MAX], stale[FALL][MAX]]);
-        assert_eq!([g.slew[u2a][RISE][MIN], g.slew[u2a][FALL][MIN]], [timed[RISE][MIN], timed[FALL][MIN]]);
-        // The scene that annotated it, a later one (bc): the min bit — the driver writes the max
-        // slew over the annotation, the min slews stay; visiting the load does not restore it.
-        g.slew_blocked = Some(std::sync::Arc::new(HashMap::from([(u2a, [true, false])])));
-        g.slew_annotated.insert(u2a, 2.0e-9);
-        g.slew[u2a] = stale;
+        assert_eq!(g.slew[u2a][RISE][MIN], 4.0e-9, "the min annotation holds");
+        assert_eq!([g.slew[u2a][RISE][MAX], g.slew[u2a][FALL][MIN], g.slew[u2a][FALL][MAX]], [timed[RISE][MAX], timed[FALL][MIN], timed[FALL][MAX]]);
+        // the driver annotated at max: it is the value, and its load takes it where the load has
+        // none of its own (its min rise annotation stays)
+        g.slew_annotated.insert(u1y, slew_annotation(&[RISE, FALL], &[MAX], 5.0e-9));
         g.find_vertex_delays(u1y, &HashMap::new(), &index, None).unwrap();
+        assert_eq!([g.slew[u1y][RISE][MAX], g.slew[u1y][FALL][MAX]], [5.0e-9, 5.0e-9]);
+        assert_eq!([g.slew[u2a][RISE][MAX], g.slew[u2a][FALL][MAX]], [5.0e-9, 5.0e-9], "copied from the annotated driver");
+        assert_eq!(g.slew[u2a][RISE][MIN], 4.0e-9);
+        // visiting the load writes its own annotations again, nothing else
         g.find_vertex_delays(u2a, &HashMap::new(), &index, None).unwrap();
-        assert_eq!([g.slew[u2a][RISE][MAX], g.slew[u2a][FALL][MAX]], [timed[RISE][MAX], timed[FALL][MAX]]);
-        assert_eq!([g.slew[u2a][RISE][MIN], g.slew[u2a][FALL][MIN]], [stale[RISE][MIN], stale[FALL][MIN]]);
-        // Unset (one scene): this scene's max annotation is the blocked one, as before.
-        g.slew_blocked = None;
-        g.find_vertex_delays(u1y, &HashMap::new(), &index, None).unwrap();
-        assert_eq!([g.slew[u2a][RISE][MAX], g.slew[u2a][FALL][MAX]], [2.0e-9, 2.0e-9]);
+        assert_eq!(g.slew[u2a][RISE][MIN], 4.0e-9);
+        assert_eq!(g.slew[u2a][FALL][MIN], timed[FALL][MIN]);
     }
 
     /// Rules (Sdc::connectedCap, parasiticLoad): a net `set_load` is keyed by its DRIVER pin and

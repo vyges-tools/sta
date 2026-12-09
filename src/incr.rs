@@ -1924,7 +1924,7 @@ fn is_latch_d_to_q(g: &Graph<'_>, e: usize) -> bool {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use crate::liberty::{Library, MAX};
+    use crate::liberty::{Library, FALL, MAX, RISE};
     use crate::liberty_parse::parse;
     use crate::netlist::{Conn, Net, Netlist, PortDir};
 
@@ -2440,7 +2440,7 @@ mod tests {
             if l != level {
                 return vec![];
             }
-            crate::scenes::annotate_max_slews(gs, Default::default(), &[(0, b2a, b2a, 0.5e-9)]);
+            crate::scenes::set_annotated_slew(gs, &[(0, b2a)], &[RISE, FALL], &[MAX], 0.5e-9);
             vec!["b2/A".into()]
         })
         .unwrap();
@@ -2448,7 +2448,7 @@ mod tests {
         assert_eq!(incs[0].visited, ["b2/A", "b2/X"], "b3/A moved within the tolerance: not enqueued");
         assert_eq!(gs[0].slew[b3x], before, "b3 keeps its slew of before the annotation");
         let mut whole = Graph::build(&libs, &nl).unwrap();
-        whole.slew_annotated.insert(b2a, 0.5e-9);
+        whole.slew_annotated.insert(b2a, crate::graph::slew_annotation(&[RISE, FALL], &[MAX], 0.5e-9));
         whole.find_delays(&par, None).unwrap();
         assert_ne!(whole.slew[b3x][0][MAX], before[0][MAX], "timed whole, b3 follows it");
         assert!(crate::fuzzy::equal(whole.slew[b3x][0][MAX], before[0][MAX]));
@@ -2466,7 +2466,7 @@ mod tests {
         let level = incs[0].levels["b2/A"];
         let before = gs[0].slew[b2x];
         annotate_by_level(&mut incs, &mut gs, &[&par], &[level], |_, gs| {
-            crate::scenes::annotate_max_slews(gs, Default::default(), &[(0, b2a, b2a, 0.5e-9)]);
+            crate::scenes::set_annotated_slew(gs, &[(0, b2a)], &[RISE, FALL], &[MAX], 0.5e-9);
             vec!["b2/A".into()]
         })
         .unwrap();

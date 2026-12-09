@@ -1464,12 +1464,11 @@ mod tests {
         let v = g.index()["b1/A"];
         g.slew[v] = [[3.0; 2]; 2];
         g.slew_limit.insert(v, 1.0);
-        g.slew_annotated.insert(v, 1.0);
+        g.slew_annotated.insert(v, crate::graph::slew_annotation(&[0, 1], &[0, 1], 1.0));
         g.pin_cap_cell.insert(v, (0, "buf".into()));
         g.ideal_clock.insert(v);
         g.ideal_clock_slew.insert(v, [[1.0; 2]; 2]);
         g.clamped.push(v);
-        g.slew_blocked = Some(Arc::new(HashMap::from([(v, [true; 2])])));
         let mut nl = buffers();
         nl.insts[0] = crate::netlist::inst("", "");
         nl.nets[1] = Net::default().into();
@@ -1478,7 +1477,6 @@ mod tests {
         assert!(g.is_free_vertex(v) && !g.index().contains_key("b1/A"));
         assert_eq!(g.slew[v], [[0.0; 2]; 2]);
         assert!(g.slew_limit.is_empty() && g.slew_annotated.is_empty() && g.pin_cap_cell.is_empty() && g.ideal_clock.is_empty() && g.ideal_clock_slew.is_empty() && g.clamped.is_empty());
-        assert!(g.slew_blocked.as_ref().is_some_and(|b| b.is_empty()));
     }
 
     /// Rule: a graph with free ids times as a fresh build of the design does — whole passes visit the

@@ -19,8 +19,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::graph::{Graph, NotInPlace};
-use crate::liberty::{ArcSet, Cell, Library, FALL, MAX, MIN, RISE};
+use crate::graph::{Graph, NotInPlace, SlewAnnotation};
+use crate::liberty::{ArcSet, Cell, Library, MAX};
 
 /// One per-scene array write of an edit, in the order the edit made it: what each view other
 /// than the editing one replays on its own slews and delays.
@@ -180,93 +180,57 @@ fn replay(g: &mut Graph<'_>, ops: &[ArrayOp]) {
     }
 }
 
-/// Where a scene's slew annotation sets its bit (`Vertex::setSlewAnnotated`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AnnotationScope {
-    /// The pin's release as shipped: ONE set of bits per vertex for every scene, the bit
-    /// `ap_index` with any `ap_index > 1` folded to 0 (`ap_index = scene * 2 + min/max`). A max
-    /// annotation in scene 0 sets the max bit; in any later scene, the MIN bit
-    /// (parallaxsw/OpenSTA#581).
-    #[default]
-    PinFold,
-    /// Bits per scene (our 0019 patch): each scene's annotation blocks that scene's own slew.
-    PerScene,
-}
-
-/// [`AnnotationScope`]'s rule: for an annotation of scene `scene` at `mm`, the scene whose bits it
-/// sets (`None`: the one set every scene reads) and the min/max bit. `scene` is the scene's
-/// `define_corners` index, NOT its place relative to the link scene.
-pub fn annotation_bit(scope: AnnotationScope, scene: usize, mm: usize) -> (Option<usize>, usize) {
-    match scope {
-        AnnotationScope::PinFold => {
-            let ap = scene * 2 + mm;
-            (None, if ap > 1 { MIN } else { ap })
-        }
-        AnnotationScope::PerScene => (Some(scene), mm),
-    }
-}
-
-/// Per scene, the vertices whose slews delay calculation keeps ([`Graph::slew_blocked`]), from
-/// each scene's max annotations by pin name (`annotated[k]`), under `scope`. Under
-/// [`AnnotationScope::PinFold`] every scene gets the SAME set (one `Arc`). A name shared by two
-/// vertices (a bidirect pin's) blocks both.
-pub fn slew_blocked(g: &Graph<'_>, annotated: &[HashMap<String, f32>], scope: AnnotationScope) -> Vec<Arc<HashMap<usize, [bool; 2]>>> {
-    let index = g.index();
-    let unique = index.len() == g.vertices.len();
-    let mut shared: HashMap<usize, [bool; 2]> = HashMap::new();
-    let mut own: Vec<HashMap<usize, [bool; 2]>> = vec![HashMap::new(); annotated.len()];
-    for (k, names) in annotated.iter().enumerate() {
-        let (slot, bit) = annotation_bit(scope, k, MAX);
-        let set = match slot {
-            None => &mut shared,
-            Some(s) => &mut own[s],
-        };
-        if unique {
-            for name in names.keys() {
-                if let Some(&v) = index.get(name.as_str()) {
-                    set.entry(v).or_default()[bit] = true;
-                }
-            }
-        } else {
-            for v in 0..g.vertices.len() {
-                if names.contains_key(&g.vname(v)) {
-                    set.entry(v).or_default()[bit] = true;
-                }
-            }
-        }
-    }
-    match scope {
-        AnnotationScope::PinFold => {
-            let one = Arc::new(shared);
-            annotated.iter().map(|_| one.clone()).collect()
-        }
-        AnnotationScope::PerScene => own.into_iter().map(Arc::new).collect(),
-    }
-}
-
-/// `Sta::setAnnotatedSlew(vertex, scene, max, riseFall, value)` for each `(scene, scene vertex, link
-/// vertex, value)`: the scene's max slews are the value and the vertex's bits are set as `scope`
-/// keeps them ([`slew_blocked`]). The bits are one map shared by the scenes' graphs; it is taken
-/// out of them to be written, not copied.
-pub fn annotate_max_slews(gs: &mut [Graph<'_>], scope: AnnotationScope, items: &[(usize, usize, usize, f32)]) {
-    if items.is_empty() {
-        return;
-    }
-    let mut maps: Vec<Arc<HashMap<usize, [bool; 2]>>> = gs.iter_mut().map(|g| g.slew_blocked.take().unwrap_or_default()).collect();
-    if scope == AnnotationScope::PinFold {
-        // one map: the others' handles on it let go
-        maps.truncate(1);
-    }
-    for &(k, vk, v, value) in items {
+/// `Sta::setAnnotatedSlew(pin, mode, min_max, rf, slew)`: the pin annotated in its mode, `at`
+/// naming the pin's vertex in EVERY scene of the mode (`(scene, vertex)`) — the annotation is the
+/// mode's, so it holds in each of them and in no scene of another mode. Each scene's slews of
+/// `rfs` × `mms` are written to the value at once, as the reference writes them into the graph;
+/// the caller makes the vertex itself invalid (`delaysInvalidFrom(vertex)`: its fanout is re-timed
+/// from it, not from its driver — OpenSTA `7eb891d`).
+pub fn set_annotated_slew(gs: &mut [Graph<'_>], at: &[(usize, usize)], rfs: &[usize], mms: &[usize], value: f32) {
+    for &(k, v) in at {
         let g = &mut gs[k];
-        g.slew[vk][RISE][MAX] = value;
-        g.slew[vk][FALL][MAX] = value;
-        g.slew_annotated.insert(vk, value);
-        let (slot, bit) = annotation_bit(scope, k, MAX);
-        Arc::make_mut(&mut maps[slot.unwrap_or(0)]).entry(v).or_default()[bit] = true;
+        let a = g.slew_annotated.entry(v).or_insert([[None; 2]; 2]);
+        for &rf in rfs {
+            for &mm in mms {
+                a[rf][mm] = Some(value);
+                g.slew[v][rf][mm] = value;
+            }
+        }
     }
-    for (k, g) in gs.iter_mut().enumerate() {
-        g.slew_blocked = Some(maps[if scope == AnnotationScope::PinFold { 0 } else { k }].clone());
+}
+
+/// `Sta::unsetAnnotatedSlew(pin, mode, min_max, rf)`: the annotation of `rfs` × `mms` removed in
+/// every scene of the mode (`at`, as [`set_annotated_slew`]). The slews stay as they are until the
+/// caller re-times the vertex from its fanin (`delaysInvalidFromFanin`; a driver or root itself).
+pub fn unset_annotated_slew(gs: &mut [Graph<'_>], at: &[(usize, usize)], rfs: &[usize], mms: &[usize]) {
+    for &(k, v) in at {
+        let g = &mut gs[k];
+        if let Some(a) = g.slew_annotated.get_mut(&v) {
+            for &rf in rfs {
+                for &mm in mms {
+                    a[rf][mm] = None;
+                }
+            }
+            if a.iter().flatten().all(Option::is_none) {
+                g.slew_annotated.remove(&v);
+            }
+        }
+    }
+}
+
+/// A mode's annotations by pin name (`Sdc::annotated_slews_`) as graph `g`'s, by vertex — for a
+/// graph made anew to carry them ([`Graph::slew_annotated`]); give it to every scene of the mode.
+/// A name shared by two vertices (a bidirect pin's driver and load) annotates both, as the
+/// reference applies a pin's annotation to each of its vertices.
+pub fn mode_slew_annotations(g: &Graph<'_>, by_pin: &HashMap<String, SlewAnnotation>) -> HashMap<usize, SlewAnnotation> {
+    if by_pin.is_empty() {
+        return HashMap::new();
+    }
+    let index = g.index();
+    if index.len() == g.vertices.len() {
+        by_pin.iter().filter_map(|(name, &a)| index.get(name).map(|&v| (v, a))).collect()
+    } else {
+        (0..g.vertices.len()).filter_map(|v| by_pin.get(&g.vname(v)).map(|&a| (v, a))).collect()
     }
 }
 
@@ -539,6 +503,7 @@ fn scene_vertex_slack(searches: &[crate::search::Search<'_, '_>], v: usize) -> f
 mod tests {
     use super::*;
     use crate::graph::EdgeKind;
+    use crate::liberty::{FALL, MIN, RISE};
     use crate::netlist::{Conn, Net, Netlist, PortDir};
 
     /// `xor2` with its two sets A->Y then B->Y (`ab`), or B->Y then A->Y; the delays tell the
@@ -770,28 +735,48 @@ mod tests {
         }
     }
 
-    /// Rule (#581, the pin's release): ONE set of annotation bits per vertex; a max annotation in
-    /// scene 0 sets the max bit, in any later scene the MIN bit — by the scene's `define_corners`
-    /// index, not by where the link scene is (here the link is scene 1). Under the 0019 scope each
-    /// scene blocks its own max.
+    /// Rule (`Sta::setAnnotatedSlew(pin, mode, …)` at the b6cfa691 pin, OpenSTA `8682580` +
+    /// `66b6210` + `7eb891d`): an annotation belongs to a MODE and holds in every scene of it, in
+    /// no scene of another mode, and only at the min/max it names. Observed on the reference
+    /// (nangate45 ss + tt in mode m1, ff in m2; `set_assigned_transition -max 0.5` on a load in
+    /// m1): ss and tt report max 0.5 and their own min, ff its computed slews. Here scenes 1 (the
+    /// link view) and 2 are one mode, scene 0 the other: a max annotation on port y survives its
+    /// driver's re-timing in both, not in scene 0, and no min slew moves. (Under the #581 fold a
+    /// mode without the first scene set only the min bit, so its max was re-timed over.)
     #[test]
-    fn annotation_bits_fold_by_scene_index_not_by_the_link_scene() {
-        let (slow, fast) = ([lib("slow", true, 1.0)], [lib("fast", true, 0.5)]);
-        let link = Graph::build_shared(&slow, Arc::new(netlist()), None).unwrap();
-        let views = scene_views(link, 1, &[&fast, &slow]).map_err(|(_, w)| w).unwrap();
-        assert_eq!(annotation_bit(AnnotationScope::PinFold, 0, MAX), (None, MAX));
-        assert_eq!(annotation_bit(AnnotationScope::PinFold, 1, MAX), (None, MIN));
-        assert_eq!(annotation_bit(AnnotationScope::PinFold, 2, MAX), (None, MIN));
-        assert_eq!(annotation_bit(AnnotationScope::PerScene, 2, MAX), (Some(2), MAX));
-        let mut annotated = vec![HashMap::new(), HashMap::new()];
-        annotated[0].insert("x1/A".to_string(), 0.2f32);
-        annotated[1].insert("x1/B".to_string(), 0.2f32);
-        let (a, b) = (views[0].index()["x1/A"], views[0].index()["x1/B"]);
-        let fold = slew_blocked(&views[1], &annotated, AnnotationScope::PinFold);
-        assert!(Arc::ptr_eq(&fold[0], &fold[1]), "one set for every scene");
-        assert_eq!((fold[0].get(&a), fold[0].get(&b)), (Some(&[false, true]), Some(&[true, false])));
-        let own = slew_blocked(&views[1], &annotated, AnnotationScope::PerScene);
-        assert_eq!((own[0].get(&a), own[0].get(&b), own[1].get(&b)), (Some(&[false, true]), None, Some(&[false, true])));
+    fn a_max_annotation_holds_in_every_scene_of_its_mode_and_no_other() {
+        let (slow, fast, typ) = ([lib("slow", true, 1.0)], [lib("fast", true, 0.5)], [lib("typ", true, 0.75)]);
+        let link = Graph::build_shared(&fast, Arc::new(netlist()), None).unwrap();
+        let mut views = scene_views(link, 1, &[&slow, &fast, &typ]).map_err(|(_, w)| w).unwrap();
+        for g in views.iter_mut() {
+            g.find_delays(&HashMap::new(), None).unwrap();
+        }
+        // the load: port y, driven by x1/Y (slew 0.1 ns from every library)
+        let (a, x1a) = (views[0].index()["x1/Y"], views[0].index()["y"]);
+        let timed: Vec<_> = views.iter().map(|g| g.slew[x1a]).collect();
+        let mode = [(1, x1a), (2, x1a)];
+        set_annotated_slew(&mut views, &mode, &[RISE, FALL], &[MAX], 0.5e-9);
+        for (k, g) in views.iter_mut().enumerate() {
+            let index = g.pin_index();
+            g.find_vertex_delays(a, &HashMap::new(), &index, None).unwrap();
+            let held = k != 0;
+            assert_eq!(g.slew[x1a][RISE][MAX] == 0.5e-9 && g.slew[x1a][FALL][MAX] == 0.5e-9, held, "scene {k}");
+            assert_eq!([g.slew[x1a][RISE][MIN], g.slew[x1a][FALL][MIN]], [timed[k][RISE][MIN], timed[k][FALL][MIN]], "scene {k}: min untouched");
+        }
+        assert_eq!(views[0].slew[x1a], timed[0], "the other mode's scene re-timed as before");
+        // unset in the mode: the next timing of the driver gives each scene its own slew back
+        unset_annotated_slew(&mut views, &mode, &[RISE, FALL], &[MAX]);
+        for (k, g) in views.iter_mut().enumerate() {
+            assert!(g.slew_annotated.is_empty());
+            let index = g.pin_index();
+            g.find_vertex_delays(a, &HashMap::new(), &index, None).unwrap();
+            assert_eq!(g.slew[x1a], timed[k], "scene {k}");
+        }
+        // by name, for a graph made anew: every vertex of the name, nothing else
+        let by_pin = HashMap::from([("y".to_string(), crate::graph::slew_annotation(&[RISE], &[MIN, MAX], 0.2e-9))]);
+        let m = mode_slew_annotations(&views[0], &by_pin);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[&x1a], [[Some(0.2e-9), Some(0.2e-9)], [None, None]]);
     }
 
     /// Ports a, b into x1; x1/Y to port y; a clock port clk on no net.
