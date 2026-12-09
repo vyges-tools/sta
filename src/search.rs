@@ -377,6 +377,22 @@ pub fn ideal_clock_slews(graph: &Graph<'_>, sdc: &Sdc) -> HashMap<usize, [[f32; 
     out
 }
 
+/// `ClkNetwork::clocks(pin)` as the fastest period: per vertex, the least period of the clocks
+/// whose network ([`clock_network`] from that clock's source alone) holds it; `None` off every
+/// clock network. What a register's sampling period reads at its clock pin (`regClkPeriod`).
+pub fn clock_network_periods(graph: &Graph<'_>, sdc: &Sdc) -> Vec<Option<f32>> {
+    let mut out: Vec<Option<f32>> = vec![None; graph.vertices.len()];
+    for c in &sdc.clocks {
+        let net = clock_network_of(graph, sdc, |o| o.name == c.name);
+        for (v, on) in net.iter().enumerate() {
+            if *on && out[v].is_none_or(|p| c.period < p) {
+                out[v] = Some(c.period);
+            }
+        }
+    }
+    out
+}
+
 /// [`clock_network`] from the sources of the clocks `want` keeps.
 fn clock_network_of(graph: &Graph<'_>, sdc: &Sdc, want: impl Fn(&crate::sdc::Clock) -> bool) -> Vec<bool> {
     let n = graph.vertices.len();

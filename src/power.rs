@@ -26,6 +26,9 @@ use crate::graph::{EdgeKind, Graph};
 use crate::liberty::{Cell, Direction, Role};
 use crate::netlist::Conn;
 
+mod sample;
+pub use sample::{sampled_change, state_in_next_state, SampleDomain};
+
 /// Where an activity came from, in the reference's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Origin {
@@ -301,18 +304,53 @@ fn change_prob(b: &Bdd, from: Edge, to: Edge, probs: &HashMap<u32, [[f32; 2]; 2]
     prob
 }
 
-/// A register output's density (upstream OpenSTA cc9027d): at most one change per active clock
-/// edge (half the clock's density), with probability at most `2 min(duty, 1 - duty)` — so
-/// `min(data density, min(duty, 1 - duty) × clock density)`, in float, continuous in the data's
-/// density (before: the data's density up to half the clock's, then `2 duty (1 - duty)` × the
-/// clock's).
-pub fn reg_output_density(in_density: f32, in_duty: f32, clk_density: f32) -> f32 {
-    let bound = in_duty.min(1.0 - in_duty) * clk_density;
-    if bound < in_density {
-        bound
+/// `evalRegOutputActivity`'s density (OpenSTA `97072f9b`, the clock gated register sampling of
+/// the b6cfa691 pin): the data is a two-state process at its own period `data_period`, sampled at
+/// the register's active edges (`clk_density / 2`), each data period holding one with probability
+/// `p = active_edges × data_period`. Its changes per data period are
+/// `min(in_density × data_period, 2 min(duty, 1 - duty))`, the duty clamped to [0, 1], and the
+/// output changes `active_edges × sampled_change(change, duty, p, same_domain)` times — every
+/// change seen when a register of a related sample domain launches the data, else a pair of
+/// changes between two samples unseen. All in float. (Before: `min(in_density,
+/// min(duty, 1 - duty) × clk_density)`.)
+pub fn reg_output_density(in_density: f32, in_duty: f32, clk_density: f32, data_period: f32, same_domain: bool) -> f32 {
+    let duty = in_duty.clamp(0.0, 1.0);
+    let active_edges = clk_density / 2.0f32;
+    let change = (in_density * data_period).min(2.0f32 * duty.min(1.0f32 - duty));
+    let p = active_edges * data_period;
+    active_edges * sampled_change(change, duty, p, same_domain)
+}
+
+/// `evalRegOutputActivity`'s period: the register's clock-network period; when it is unknown, or
+/// the active edges (`clk_density / 2`) come faster than it allows (a gated clock cannot), one
+/// over the active edges (0 without any).
+pub fn reg_sample_period(reg_clk_period: f32, clk_density: f32) -> f32 {
+    let active_edges = clk_density / 2.0f32;
+    if reg_clk_period <= 0.0 || active_edges * reg_clk_period > 1.0 {
+        if active_edges > 0.0 {
+            1.0f32 / active_edges
+        } else {
+            0.0
+        }
     } else {
-        in_density
+        reg_clk_period
     }
+}
+
+/// `stateNextCofactors`: the next state's diagram with the state 0 then 1 (`IQ = value`,
+/// `IQN = !value`, each port the diagram has a variable for).
+fn state_next_cofactors(b: &mut Bdd, f: Edge, iq: Option<&str>, iqn: Option<&str>) -> [Edge; 2] {
+    let mut out = [f; 2];
+    for value in [false, true] {
+        let mut node = f;
+        for (port, port_value) in [(iq, value), (iqn, !value)] {
+            if let Some(v) = port.and_then(|p| b.var_index(p)) {
+                node = b.restrict(node, v, port_value);
+            }
+        }
+        out[usize::from(value)] = node;
+    }
+    out
 }
 
 /// `evalRegHoldActivity`: a register whose next state names its own state (`IQ`, `IQN`) — an
@@ -327,15 +365,10 @@ pub fn eval_reg_hold_activity(data: &FuncExpr, iq: Option<&str>, iqn: Option<&st
         return None;
     }
     let (mut b, f) = Bdd::of(data);
+    let state_next = state_next_cofactors(&mut b, f, iq, iqn);
     let mut state_duty = [0.0f32; 2];
     for value in [false, true] {
-        let mut node = f;
-        for (port, port_value) in [(iq, value), (iqn, !value)] {
-            if let Some(v) = port.and_then(|p| b.var_index(p)) {
-                node = b.restrict(node, v, port_value);
-            }
-        }
-        state_duty[usize::from(value)] = eval_bdd_duty(&b, node, pins);
+        state_duty[usize::from(value)] = eval_bdd_duty(&b, state_next[usize::from(value)], pins);
     }
     let set = state_duty[0];
     let clear = (1.0 - f64::from(state_duty[1])) as f32;
@@ -462,6 +495,10 @@ pub struct ActivityInputs<'x> {
     /// The period of the fastest clock among the vertex's arrivals (`findClk`), any pin; `None`
     /// without one.
     pub clk_period: &'x [Option<f32>],
+    /// The period of the fastest clock whose NETWORK holds the vertex (`ClkNetwork::clocks`, see
+    /// [`crate::search::clock_network_periods`]); `None` off every clock network. A register's
+    /// sampling period reads it at its clock pin (`regClkPeriod`).
+    pub clk_network_period: &'x [Option<f32>],
     /// Per vertex, the value the logic simulation holds it at (`Sim::simValue`), if constant.
     pub constant: &'x [Option<bool>],
     /// The SDC's fastest clock period (0 without clocks) and the time unit.
@@ -553,6 +590,11 @@ struct Prop<'x, 'g, 'a> {
     visited_regs: BTreeSet<usize>,
     max_change: f32,
     max_change_pin: Option<usize>,
+    /// `reg_domain_cache_`, `drvr_domains_cache_`, `data_clk_period_cache_`: the sample domains
+    /// ([`sample`]) for one propagation.
+    reg_domain_cache: HashMap<(usize, usize), SampleDomain>,
+    drvr_domains_cache: HashMap<Option<usize>, Vec<SampleDomain>>,
+    data_clk_period_cache: HashMap<usize, f32>,
 }
 
 /// `ensureActivities`: seed the roots, propagate through the combinational logic, then pass
@@ -619,6 +661,9 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
             visited_regs: BTreeSet::new(),
             max_change: 0.0,
             max_change_pin: None,
+            reg_domain_cache: HashMap::new(),
+            drvr_domains_cache: HashMap::new(),
+            data_clk_period_cache: HashMap::new(),
         })
     }
 
@@ -959,7 +1004,7 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
     }
 
     /// One register output: the data's activity through the register — a register's output is
-    /// [`reg_output_density`], then [`eval_reg_hold_activity`] when the data names the state; a
+    /// [`Prop::eval_reg_output_activity`]; a
     /// latch passes the data while open when the data toggles faster than half the clock.
     /// A missing output (an `ff` naming one) is still evaluated and kept under no port.
     fn seed_reg_output(&mut self, i: usize, seq: &crate::liberty::Seq, output: Option<&str>, invert: bool) {
@@ -974,12 +1019,7 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
         let mut out_duty = in_duty;
         let clk_density = clk.density;
         if seq.is_register {
-            out_density = reg_output_density(in_density, in_duty, clk_density);
-            if let Some(data) = &data {
-                if let Some((density, duty)) = eval_reg_hold_activity(data, seq.output.as_deref(), seq.output_inv.as_deref(), clk_density, out_density, &view) {
-                    (out_density, out_duty) = (density, duty);
-                }
-            }
+            (out_density, out_duty) = self.eval_reg_output_activity(i, seq, data.as_ref(), in_density, in_duty, clk_density);
         } else if in_density > clk_density / 2.0 {
             let clk_invert = matches!(&clk_func, Some(FuncExpr::Not(x)) if matches!(**x, FuncExpr::Port(_)));
             out_density = if clk_invert { in_density * (1.0 - clk.duty) } else { in_density * clk.duty };
@@ -1001,6 +1041,28 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
         if let Some(output) = output {
             self.act.seq.insert((i, output.to_string()), out);
         }
+    }
+}
+
+impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
+    /// `evalRegOutputActivity` (OpenSTA `97072f9b`): the register's sampling period
+    /// ([`reg_sample_period`] of `regClkPeriod`), the data's period (`dataPeriod`, at most it),
+    /// whether the data is launched in a related sample domain (`dataInSampleDomain`), the
+    /// output density ([`reg_output_density`]) at the data's duty — then, when the next state
+    /// names the state, the hold solved instead ([`eval_reg_hold_activity`]).
+    fn eval_reg_output_activity(&mut self, i: usize, seq: &crate::liberty::Seq, data: Option<&FuncExpr>, in_density: f32, in_duty: f32, clk_density: f32) -> (f32, f32) {
+        let period = reg_sample_period(self.reg_clk_period(i, seq), clk_density);
+        let data_period = self.data_period(i, data, period);
+        let same_domain = self.data_in_sample_domain(i, seq);
+        let mut out_density = reg_output_density(in_density, in_duty, clk_density, data_period, same_domain);
+        let mut out_duty = in_duty;
+        if let Some(data) = data {
+            let view = InstView { p: self, inst: i };
+            if let Some((density, duty)) = eval_reg_hold_activity(data, seq.output.as_deref(), seq.output_inv.as_deref(), clk_density, out_density, &view) {
+                (out_density, out_duty) = (density, duty);
+            }
+        }
+        (out_density, out_duty)
     }
 }
 
@@ -1649,15 +1711,50 @@ mod tests {
         assert_eq!(input_group_duty(None, &p), 1.0);
     }
 
-    // A register's output changes at most once per active edge, with probability at most
-    // 2 min(p, 1 - p): min(data density, min(p, 1 - p) × clock density).
+    // Rule (`sampledChange`, OpenSTA 97072f9b): a two-state input with `change` changes per period
+    // sampled in a period with probability p differs between two samples
+    // change / (p + (1 - p) u), u = change / (2 duty (1 - duty)) — or, launched in a related
+    // domain (synchronous), min(change / p, 2 min(duty, 1 - duty)), 0 with p = 0. A constant duty
+    // or no change: 0.
     #[test]
-    fn a_register_output_is_continuous_in_the_data_density() {
-        assert_eq!(reg_output_density(1e6, 0.5, 2e8), 1e6);
-        assert_eq!(reg_output_density(4e8, 0.5, 2e8), 1e8);
-        assert_eq!(reg_output_density(4e8, 0.25, 2e8), 5e7);
-        // slower than half the clock but bounded by the duty: 0.1 × 2e8 = 2e7 < 9e7
-        assert_eq!(reg_output_density(9e7, 0.9, 2e8), 0.100000024 * 2e8);
+    fn a_sampled_input_differs_between_samples() {
+        assert_eq!(sampled_change(0.1, 0.5, 0.25, false), 0.1 / (0.25 + 0.75 * 0.2));
+        assert_eq!(sampled_change(0.1, 0.5, 1.0, false), 0.1, "every period sampled: the change itself");
+        assert_eq!(sampled_change(0.1, 0.5, 0.5, true), 0.2);
+        assert_eq!(sampled_change(0.5, 0.1, 0.25, true), 0.2, "bounded by 2 min(duty, 1 - duty)");
+        assert_eq!(sampled_change(0.5, 0.5, 0.0, true), 0.0);
+        assert_eq!(sampled_change(0.0, 0.5, 0.5, false), 0.0);
+        assert_eq!(sampled_change(0.5, 1.0, 0.5, false), 0.0);
+    }
+
+    // Rule (`evalRegOutputActivity`, OpenSTA 97072f9b): the output changes
+    // active_edges × sampledChange(min(in × data_period, 2 min(d, 1 - d)), d, active_edges ×
+    // data_period, same) — a 4 ns register sampling 1 ns random data at 0.1 per ns sees a quarter of
+    // its periods: 2.5e8 × 0.1 / 0.4. The sampling period is the clock network's unless the active
+    // edges come faster (then 1 / active edges).
+    #[test]
+    fn a_register_samples_its_data_at_its_active_edges() {
+        assert_eq!(reg_output_density(1e8, 0.5, 5e8, 1e-9, false), 2.5e8 * (0.1 / 0.4));
+        // every period sampled: the change per period itself, in float
+        assert_eq!(reg_output_density(1e8, 0.5, 2e9, 1e-9, false), 1e9 * (1e8f32 * 1e-9f32));
+        assert_eq!(reg_output_density(1e8, 1.5, 2e9, 1e-9, false), 0.0, "the duty clamped to 1: constant");
+        assert_eq!(reg_sample_period(1e-9, 1e9), 1e-9);
+        assert_eq!(reg_sample_period(0.0, 1e9), 2e-9);
+        assert_eq!(reg_sample_period(1e-9, 4e9), 5e-10);
+        assert_eq!(reg_sample_period(0.0, 0.0), 0.0);
+    }
+
+    // Rule (`PwrSampleDomain::related`): the same resolved clock and a shared enable, or no
+    // enables on either.
+    #[test]
+    fn sample_domains_relate_on_one_clock_and_a_shared_enable() {
+        let d = |clock: Option<usize>, enables: &[usize]| SampleDomain { clock, enables: enables.to_vec() };
+        assert!(d(Some(1), &[]).related(&d(Some(1), &[])));
+        assert!(d(Some(1), &[4, 7]).related(&d(Some(1), &[7])));
+        assert!(!d(Some(1), &[4]).related(&d(Some(1), &[7])));
+        assert!(!d(Some(1), &[4]).related(&d(Some(1), &[])));
+        assert!(!d(Some(1), &[]).related(&d(Some(2), &[])));
+        assert!(!d(None, &[]).related(&d(None, &[])), "an unresolved clock relates to nothing");
     }
 
     // An enable flop's next state (D & DE) | (IQ & !DE): set with u = P(D) P(DE), cleared with
@@ -1716,7 +1813,7 @@ mod tests {
         let level = g.levels().unwrap();
         let (f, none, zero) = (vec![false; n], vec![None; n], vec![0.0; n]);
         let clk = vec![clk_period; n];
-        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &f, clock: &none, avg_rf_slew: &zero, clk_period: &clk, constant: &vec![None; n], min_period, time_unit: 1e-9 };
+        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &f, clock: &none, avg_rf_slew: &zero, clk_period: &clk, clk_network_period: &vec![None; n], constant: &vec![None; n], min_period, time_unit: 1e-9 };
         ensure_activities(g, &inp).unwrap()
     }
 
@@ -1750,7 +1847,7 @@ mod tests {
         let mut is_clock = f.clone();
         is_clock[at("u/A")] = true;
         let clk = vec![Some(2e-8); n];
-        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &is_clock, clock: &none, avg_rf_slew: &zero, clk_period: &clk, constant: &none.iter().map(|_| None).collect::<Vec<_>>(), min_period: 0.0, time_unit: 1e-9 };
+        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &is_clock, clock: &none, avg_rf_slew: &zero, clk_period: &clk, clk_network_period: &vec![None; n], constant: &none.iter().map(|_| None).collect::<Vec<_>>(), min_period: 0.0, time_unit: 1e-9 };
         let act = ensure_activities(&g, &inp).unwrap();
         let d = |v: &str| act.pin[at(v)].unwrap().density;
         assert_eq!((d("m/Q"), d("u/A")), (1e8, 1e8), "seeded, then a load: not bounded");
@@ -1883,7 +1980,7 @@ mod tests {
         let (f, none) = (vec![false; n], vec![None; n]);
         let mut constant = vec![None; n];
         constant[at("u_held/Y")] = Some(false);
-        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &f, clock: &none, avg_rf_slew: &vec![0.0; n], clk_period: &vec![None; n], constant: &constant, min_period: 1e-8, time_unit: 1e-9 };
+        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &f, clock: &none, avg_rf_slew: &vec![0.0; n], clk_period: &vec![None; n], clk_network_period: &vec![None; n], constant: &constant, min_period: 1e-8, time_unit: 1e-9 };
         let act = ensure_activities(&g, &inp).unwrap();
         let constants = HashMap::from([("u_held/Y".to_string(), false)]);
         let pw = PowerInputs { constants: &constants, ideal_clock_slew: &vec![None; n], load_cap: &vec![0.0; n], link_libs: &libs };
@@ -1922,7 +2019,7 @@ mod tests {
         let at = |n: &str| (0..g.vertices.len()).position(|v| g.vname(v) == n).unwrap();
         let level = g.levels().unwrap();
         let (f, none, slew) = (vec![false; n], vec![None; n], vec![1e-6f32; n]);
-        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &f, clock: &none, avg_rf_slew: &slew, clk_period: &vec![None; n], constant: &vec![None; n], min_period: 1e-8, time_unit: 1e-9 };
+        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &f, clock: &none, avg_rf_slew: &slew, clk_period: &vec![None; n], clk_network_period: &vec![None; n], constant: &vec![None; n], min_period: 1e-8, time_unit: 1e-9 };
         let act = ensure_activities(&g, &inp).unwrap();
         let d = |v: &str| act.pin[at(v)].unwrap().density;
         assert_eq!((d("m/Q"), d("u/A")), (1e7, 1e7), "seeded, then a load: not bounded by the slew");
@@ -1953,4 +2050,253 @@ mod tests {
         let p = pins(&[("A", 1e7, 0.5), ("B", 2e7, 0.25), ("C", 1e7, 0.5)]);
         assert_eq!(eval_diff_duty(&f("A & B"), "A", Some(&f("C")), &p), 0.125);
     }
+
+    /// Registers, enable flops, clock gates (one with a test enable), xor, and, a tie cell — the
+    /// cells of the reference's clock gated register tests, with scalar timing.
+    const SAMPLE_LIB: &str = r#"library (p6) {
+  delay_model : table_lookup;
+  time_unit : "1ns"; voltage_unit : "1V"; current_unit : "1mA"; capacitive_load_unit (1, pf);
+  leakage_power_unit : "1nW"; pulling_resistance_unit : "1kohm";
+  nom_voltage : 1.8; nom_temperature : 25; nom_process : 1;
+  default_inout_pin_cap : 0.001; default_input_pin_cap : 0.001; default_output_pin_cap : 0;
+  input_threshold_pct_rise : 50; input_threshold_pct_fall : 50; output_threshold_pct_rise : 50; output_threshold_pct_fall : 50;
+  slew_lower_threshold_pct_rise : 20; slew_lower_threshold_pct_fall : 20; slew_upper_threshold_pct_rise : 80; slew_upper_threshold_pct_fall : 80;
+  cell (dfxtp) { area : 4;
+    ff (IQ, IQN) { clocked_on : "CLK"; next_state : "D"; }
+    pin (CLK) { direction : input; clock : true; capacitance : 0.001; }
+    pin (D) { direction : input; capacitance : 0.001;
+      timing () { related_pin : "CLK"; timing_type : setup_rising; rise_constraint (scalar) { values ("0.05"); } fall_constraint (scalar) { values ("0.05"); } }
+      timing () { related_pin : "CLK"; timing_type : hold_rising; rise_constraint (scalar) { values ("0.01"); } fall_constraint (scalar) { values ("0.01"); } } }
+    pin (Q) { direction : output; function : "IQ";
+      timing () { related_pin : "CLK"; timing_type : rising_edge; timing_sense : non_unate;
+        cell_rise (scalar) { values ("0.1"); } rise_transition (scalar) { values ("0.05"); }
+        cell_fall (scalar) { values ("0.1"); } fall_transition (scalar) { values ("0.05"); } } } }
+  cell (dfxbp) { area : 5;
+    ff (IQ, IQN) { clocked_on : "CLK"; next_state : "D"; }
+    pin (CLK) { direction : input; clock : true; capacitance : 0.001; }
+    pin (D) { direction : input; capacitance : 0.001;
+      timing () { related_pin : "CLK"; timing_type : setup_rising; rise_constraint (scalar) { values ("0.05"); } fall_constraint (scalar) { values ("0.05"); } } }
+    pin (Q) { direction : output; function : "IQ";
+      timing () { related_pin : "CLK"; timing_type : rising_edge; timing_sense : non_unate;
+        cell_rise (scalar) { values ("0.1"); } rise_transition (scalar) { values ("0.05"); }
+        cell_fall (scalar) { values ("0.1"); } fall_transition (scalar) { values ("0.05"); } } }
+    pin (Q_N) { direction : output; function : "IQN";
+      timing () { related_pin : "CLK"; timing_type : rising_edge; timing_sense : non_unate;
+        cell_rise (scalar) { values ("0.1"); } rise_transition (scalar) { values ("0.05"); }
+        cell_fall (scalar) { values ("0.1"); } fall_transition (scalar) { values ("0.05"); } } } }
+  cell (edfxtp) { area : 6;
+    ff (IQ, IQN) { clocked_on : "CLK"; next_state : "(D&DE) | (IQ&!DE)"; }
+    pin (CLK) { direction : input; clock : true; capacitance : 0.001; }
+    pin (D) { direction : input; capacitance : 0.001;
+      timing () { related_pin : "CLK"; timing_type : setup_rising; rise_constraint (scalar) { values ("0.05"); } fall_constraint (scalar) { values ("0.05"); } } }
+    pin (DE) { direction : input; capacitance : 0.001;
+      timing () { related_pin : "CLK"; timing_type : setup_rising; rise_constraint (scalar) { values ("0.05"); } fall_constraint (scalar) { values ("0.05"); } } }
+    pin (Q) { direction : output; function : "IQ";
+      timing () { related_pin : "CLK"; timing_type : rising_edge; timing_sense : non_unate;
+        cell_rise (scalar) { values ("0.1"); } rise_transition (scalar) { values ("0.05"); }
+        cell_fall (scalar) { values ("0.1"); } fall_transition (scalar) { values ("0.05"); } } } }
+  cell (dlclkp) { area : 8; clock_gating_integrated_cell : "latch_posedge";
+    pin (CLK) { direction : input; clock : true; clock_gate_clock_pin : true; capacitance : 0.001; }
+    pin (GATE) { direction : input; clock_gate_enable_pin : true; capacitance : 0.001;
+      timing () { related_pin : "CLK"; timing_type : setup_rising; rise_constraint (scalar) { values ("0.05"); } fall_constraint (scalar) { values ("0.05"); } } }
+    pin (GCLK) { direction : output; clock_gate_out_pin : true;
+      timing () { related_pin : "CLK"; timing_sense : positive_unate;
+        cell_rise (scalar) { values ("0.1"); } rise_transition (scalar) { values ("0.05"); }
+        cell_fall (scalar) { values ("0.1"); } fall_transition (scalar) { values ("0.05"); } } } }
+  cell (sdlclkp) { area : 9; clock_gating_integrated_cell : "latch_posedge_precontrol";
+    pin (CLK) { direction : input; clock : true; clock_gate_clock_pin : true; capacitance : 0.001; }
+    pin (GATE) { direction : input; clock_gate_enable_pin : true; capacitance : 0.001;
+      timing () { related_pin : "CLK"; timing_type : setup_rising; rise_constraint (scalar) { values ("0.05"); } fall_constraint (scalar) { values ("0.05"); } } }
+    pin (SCE) { direction : input; clock_gate_test_pin : true; capacitance : 0.001;
+      timing () { related_pin : "CLK"; timing_type : setup_rising; rise_constraint (scalar) { values ("0.05"); } fall_constraint (scalar) { values ("0.05"); } } }
+    pin (GCLK) { direction : output; clock_gate_out_pin : true;
+      timing () { related_pin : "CLK"; timing_sense : positive_unate;
+        cell_rise (scalar) { values ("0.1"); } rise_transition (scalar) { values ("0.05"); }
+        cell_fall (scalar) { values ("0.1"); } fall_transition (scalar) { values ("0.05"); } } } }
+  cell (xor2) { area : 2;
+    pin (A) { direction : input; capacitance : 0.001; } pin (B) { direction : input; capacitance : 0.001; }
+    pin (X) { direction : output; function : "A^B";
+      timing () { related_pin : "A"; timing_sense : non_unate;
+        cell_rise (scalar) { values ("0.1"); } rise_transition (scalar) { values ("0.05"); }
+        cell_fall (scalar) { values ("0.1"); } fall_transition (scalar) { values ("0.05"); } }
+      timing () { related_pin : "B"; timing_sense : non_unate;
+        cell_rise (scalar) { values ("0.1"); } rise_transition (scalar) { values ("0.05"); }
+        cell_fall (scalar) { values ("0.1"); } fall_transition (scalar) { values ("0.05"); } } } }
+  cell (and2) { area : 2;
+    pin (A) { direction : input; capacitance : 0.001; } pin (B) { direction : input; capacitance : 0.001; }
+    pin (X) { direction : output; function : "A&B";
+      timing () { related_pin : "A"; timing_sense : positive_unate;
+        cell_rise (scalar) { values ("0.1"); } rise_transition (scalar) { values ("0.05"); }
+        cell_fall (scalar) { values ("0.1"); } fall_transition (scalar) { values ("0.05"); } }
+      timing () { related_pin : "B"; timing_sense : positive_unate;
+        cell_rise (scalar) { values ("0.1"); } rise_transition (scalar) { values ("0.05"); }
+        cell_fall (scalar) { values ("0.1"); } fall_transition (scalar) { values ("0.05"); } } } }
+  cell (conb) { area : 1;
+    pin (HI) { direction : output; function : "1"; }
+    pin (LO) { direction : output; function : "0"; } }
+}"#;
+
+    /// A netlist of `(instance, cell, [(port, net)])`, each port a net of its name.
+    /// `(instance, cell, [(port, net)])`.
+    type InstSpec<'s> = (&'s str, &'s str, &'s [(&'s str, &'s str)]);
+
+    fn sample_design(ports: &[(&str, crate::netlist::PortDir)], insts: &[InstSpec<'_>]) -> crate::netlist::Netlist {
+        use crate::netlist::{Net, Netlist};
+        let mut nets: Vec<Net> = Vec::new();
+        let at = |nets: &mut Vec<Net>, name: &str| match nets.iter().position(|n| n.name == name) {
+            Some(k) => k,
+            None => {
+                nets.push(Net { name: name.into(), pins: Vec::new() });
+                nets.len() - 1
+            }
+        };
+        for (k, (_, _, conns)) in insts.iter().enumerate() {
+            for (port, net) in conns.iter() {
+                let n = at(&mut nets, net);
+                nets[n].pins.push(Conn::Inst(k, (*port).into()));
+            }
+        }
+        for (k, (port, _)) in ports.iter().enumerate() {
+            let n = at(&mut nets, port);
+            nets[n].pins.push(Conn::Port(k));
+        }
+        Netlist {
+            insts: insts.iter().map(|(n, c, _)| crate::netlist::inst(*n, *c)).collect(),
+            ports: ports.iter().map(|(p, d)| ((*p).into(), *d)).collect(),
+            nets: nets.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// The propagation with the timer's inputs: arrivals for `findClk`, the clock network, the
+    /// simulation's constants, ideal clocks of the given `(port, period)`s, no slew bound.
+    fn sample_activities(nl: &crate::netlist::Netlist, clocks: &[(&str, f32)]) -> HashMap<String, Activity> {
+        use crate::sdc::{Clock, Sdc};
+        let libs = [crate::liberty::Library::read(&crate::liberty_parse::parse(SAMPLE_LIB).unwrap()).unwrap()];
+        let mut g = Graph::build(&libs, nl).unwrap();
+        g.find_delays(&HashMap::new(), None).unwrap();
+        let sdc = Sdc { clocks: clocks.iter().map(|(p, t)| Clock::new(p, *t, p, false)).collect(), input_delays: vec![], output_delays: vec![], path_delays: vec![] };
+        let mut s = crate::search::Search::in_graph_order(&g, &sdc);
+        s.find_arrivals().unwrap();
+        let n = g.vertices.len();
+        let level = g.levels().unwrap();
+        let clock_source: Vec<bool> = (0..n).map(|v| clocks.iter().any(|(p, _)| g.vname(v) == *p)).collect();
+        let is_clock: Vec<bool> = (0..n).map(|v| s.is_clock(v)).collect();
+        let clock: Vec<Option<Activity>> = (0..n).map(|v| if is_clock[v] { s.find_clk(v).map(|c| clock_activity(c.period, c.waveform[0], c.waveform[1])) } else { None }).collect();
+        let clk_period: Vec<Option<f32>> = (0..n).map(|v| s.find_clk(v).map(|c| c.period)).collect();
+        let clk_network_period = crate::search::clock_network_periods(&g, &sdc);
+        let (consts, _) = crate::sim::constants(&libs, nl, &[], &HashMap::new(), &HashMap::new()).unwrap();
+        let constant: Vec<Option<bool>> = (0..n).map(|v| consts.get(&g.vname(v)).copied()).collect();
+        let min_period = clocks.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+        let inp = ActivityInputs { level: &level, clock_source: &clock_source, is_clock: &is_clock, clock: &clock, avg_rf_slew: &vec![0.0; n], clk_period: &clk_period, clk_network_period: &clk_network_period, constant: &constant, min_period, time_unit: 1e-9 };
+        let act = ensure_activities(&g, &inp).unwrap();
+        (0..n).filter_map(|v| act.pin[v].map(|a| (g.vname(v), a))).collect()
+    }
+
+    /// Each `(pin, density, duty)` as the reference prints it (`get_property activity`: the
+    /// density to six digits): within that rounding.
+    fn assert_activities(act: &HashMap<String, Activity>, want: &[(&str, f32, f32)]) {
+        for &(pin, density, duty) in want {
+            let a = act.get(pin).unwrap_or_else(|| panic!("{pin} has no activity"));
+            assert!((a.density - density).abs() <= 1e-5 * density.max(1.0), "{pin}: density {} want {density}", a.density);
+            assert!((a.duty - duty).abs() <= 1e-6, "{pin}: duty {} want {duty}", a.duty);
+        }
+    }
+
+    use crate::netlist::PortDir::{Input as In, Output as Out};
+
+    // Rule (OpenSTA 97072f9b, the reference's power_gated_reg_pipeline cases, values from the
+    // b6cfa691 reference on this library with the default input activity, 0.1 per 1 ns): behind
+    // a clock gate on `en` (gated clock 1e9 / s) a register samples random port data in half the
+    // periods (8.33e7); the registers after it on the same gate see every change (8.33e7 again,
+    // not fewer); through an xor with a port the data is taken as synchronous (1.67e8, 2.33e8).
+    #[test]
+    fn registers_behind_one_clock_gate_see_every_change_of_each_other() {
+        let nl = sample_design(
+            &[("clk", In), ("x", In), ("en", In), ("s", In), ("g", Out), ("h", Out)],
+            &[
+                ("icg", "dlclkp", &[("CLK", "clk"), ("GATE", "en"), ("GCLK", "gclk")]),
+                ("g0", "dfxtp", &[("CLK", "gclk"), ("D", "x"), ("Q", "r1")]),
+                ("g1", "dfxtp", &[("CLK", "gclk"), ("D", "r1"), ("Q", "r2")]),
+                ("g2", "dfxtp", &[("CLK", "gclk"), ("D", "r2"), ("Q", "g")]),
+                ("c0", "dfxtp", &[("CLK", "gclk"), ("D", "x"), ("Q", "c1")]),
+                ("x0", "xor2", &[("A", "c1"), ("B", "s"), ("X", "cx0")]),
+                ("cc1", "dfxtp", &[("CLK", "gclk"), ("D", "cx0"), ("Q", "c2")]),
+                ("x1", "xor2", &[("A", "c2"), ("B", "s"), ("X", "cx1")]),
+                ("cc2", "dfxtp", &[("CLK", "gclk"), ("D", "cx1"), ("Q", "h")]),
+            ],
+        );
+        let act = sample_activities(&nl, &[("clk", 1e-9)]);
+        assert_activities(
+            &act,
+            &[("icg/GCLK", 1e9, 0.25), ("g0/Q", 8.33333e7, 0.5), ("g1/Q", 8.33333e7, 0.5), ("g2/Q", 8.33333e7, 0.5), ("c0/Q", 8.33333e7, 0.5), ("x0/X", 1.66667e8, 0.5), ("cc1/Q", 1.66667e8, 0.5), ("x1/X", 2.33333e8, 0.5), ("cc2/Q", 2.33333e8, 0.5)],
+        );
+    }
+
+    // Rule (`clockDomain`, `related`): nested clock gates on en then m give the inner registers
+    // the enables {en, m}, the outer ones {en}: they share en, so each samples the other's data
+    // as synchronous — g1 (en) sees all of g2's (en & m) changes (6.25e7), g2b all of g1b's.
+    #[test]
+    fn nested_clock_gates_share_their_outer_enable() {
+        let nl = sample_design(
+            &[("clk", In), ("x", In), ("en", In), ("m", In), ("q3", Out), ("q4", Out)],
+            &[
+                ("icg1", "dlclkp", &[("CLK", "clk"), ("GATE", "en"), ("GCLK", "gclk1")]),
+                ("icg2", "dlclkp", &[("CLK", "gclk1"), ("GATE", "m"), ("GCLK", "gclk2")]),
+                ("g2", "dfxtp", &[("CLK", "gclk2"), ("D", "x"), ("Q", "b3")]),
+                ("g1", "dfxtp", &[("CLK", "gclk1"), ("D", "b3"), ("Q", "q3")]),
+                ("g1b", "dfxtp", &[("CLK", "gclk1"), ("D", "x"), ("Q", "b4")]),
+                ("g2b", "dfxtp", &[("CLK", "gclk2"), ("D", "b4"), ("Q", "q4")]),
+            ],
+        );
+        let act = sample_activities(&nl, &[("clk", 1e-9)]);
+        assert_activities(&act, &[("icg1/GCLK", 1e9, 0.25), ("icg2/GCLK", 5e8, 0.125), ("g2/Q", 6.25e7, 0.5), ("g1/Q", 6.25e7, 0.5), ("g1b/Q", 8.33333e7, 0.5), ("g2b/Q", 8.33333e7, 0.5)]);
+    }
+
+    // Rule (`clockDomain` ends at a port; `dataPeriod`): a 4 ns register fed by a 1 ns one is in
+    // another domain and samples it as random data at the 1 ns period (6.25e7).
+    #[test]
+    fn a_register_on_a_slower_clock_samples_random_data() {
+        let nl = sample_design(
+            &[("clka", In), ("clkb", In), ("x", In), ("qb", Out)],
+            &[("pa", "dfxtp", &[("CLK", "clka"), ("D", "x"), ("Q", "qa")]), ("pb", "dfxtp", &[("CLK", "clkb"), ("D", "qa"), ("Q", "qb")])],
+        );
+        let act = sample_activities(&nl, &[("clka", 1e-9), ("clkb", 4e-9)]);
+        assert_activities(&act, &[("pa/Q", 1e8, 0.5), ("pb/Q", 6.25e7, 0.5)]);
+    }
+
+    // Rule (`clockDomain`, `rootDrivers`): a clock gate's TEST enable is left out of the domain,
+    // and a constant (the tie cell) is no root driver, so gates sharing only a scan enable port or
+    // a tie relate nothing: s2 and t2 sample s1's and t1's data as random (8.82e7, 7.14e7), not
+    // as synchronous; nor do u5 and u6, whose enables are each ANDed with one tie-high (7.14e7).
+    // The scan enable still opens the gate (1.5e9).
+    #[test]
+    fn a_shared_test_enable_or_tie_relates_no_registers() {
+        let nl = sample_design(
+            &[("clk", In), ("x", In), ("en1", In), ("en2", In), ("se", In), ("q1", Out), ("q2", Out), ("qn", Out), ("q3", Out)],
+            &[
+                ("icg1", "sdlclkp", &[("CLK", "clk"), ("GATE", "en1"), ("SCE", "se"), ("GCLK", "gclk1")]),
+                ("icg2", "sdlclkp", &[("CLK", "clk"), ("GATE", "en2"), ("SCE", "se"), ("GCLK", "gclk2")]),
+                ("s1", "dfxtp", &[("CLK", "gclk1"), ("D", "x"), ("Q", "b1")]),
+                ("s2", "dfxtp", &[("CLK", "gclk2"), ("D", "b1"), ("Q", "q1")]),
+                ("tie", "conb", &[("LO", "lo")]),
+                ("icg3", "sdlclkp", &[("CLK", "clk"), ("GATE", "en1"), ("SCE", "lo"), ("GCLK", "gclk3")]),
+                ("icg4", "sdlclkp", &[("CLK", "clk"), ("GATE", "en2"), ("SCE", "lo"), ("GCLK", "gclk4")]),
+                ("t1", "dfxtp", &[("CLK", "gclk3"), ("D", "x"), ("Q", "b2")]),
+                ("t2", "dfxbp", &[("CLK", "gclk4"), ("D", "b2"), ("Q", "q2"), ("Q_N", "qn")]),
+                ("tieh", "conb", &[("HI", "hi")]),
+                ("ga5", "and2", &[("A", "en1"), ("B", "hi"), ("X", "a5")]),
+                ("ga6", "and2", &[("A", "en2"), ("B", "hi"), ("X", "a6")]),
+                ("icg5", "dlclkp", &[("CLK", "clk"), ("GATE", "a5"), ("GCLK", "gclk5")]),
+                ("icg6", "dlclkp", &[("CLK", "clk"), ("GATE", "a6"), ("GCLK", "gclk6")]),
+                ("u5", "dfxtp", &[("CLK", "gclk5"), ("D", "x"), ("Q", "b5")]),
+                ("u6", "dfxtp", &[("CLK", "gclk6"), ("D", "b5"), ("Q", "q3")]),
+            ],
+        );
+        let act = sample_activities(&nl, &[("clk", 1e-9)]);
+        assert_activities(
+            &act,
+            &[("icg1/GCLK", 1.5e9, 0.375), ("s1/Q", 9.375e7, 0.5), ("s2/Q", 8.82353e7, 0.5), ("icg3/GCLK", 1e9, 0.25), ("t1/Q", 8.33333e7, 0.5), ("t2/Q", 7.14286e7, 0.5), ("t2/Q_N", 7.14286e7, 0.5), ("ga5/X", 1e8, 0.5), ("icg5/GCLK", 1e9, 0.25), ("u5/Q", 8.33333e7, 0.5), ("u6/Q", 7.14286e7, 0.5)],
+        );
+    }
+
 }
