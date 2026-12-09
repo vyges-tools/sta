@@ -934,8 +934,17 @@ struct ConnectedPins<'n> {
 
 impl ConnectedPins<'_> {
     /// `get_pins <pattern>` ([`vyges_loom::sdc::pins_matching`]): the pins' names, in net order.
+    /// A hierarchical database names a leaf instance by its path with plain dividers (`u/ff`; a
+    /// flat one escapes them, `u\/ff`), and the reference's hierarchical network walks
+    /// `u/ff/D0` level by level to that instance's pin: a plain name the flat split finds
+    /// nothing for is that pin when an instance with an unescaped divider has it.
     fn matching(&self, pattern: &str) -> Vec<String> {
-        vyges_loom::sdc::pins_matching(pattern, &self.insts, &self.at).into_iter().map(|j| self.names[j].clone()).collect()
+        let flat: Vec<String> = vyges_loom::sdc::pins_matching(pattern, &self.insts, &self.at).into_iter().map(|j| self.names[j].clone()).collect();
+        if !flat.is_empty() || is_pattern(pattern) || pattern.contains('\\') {
+            return flat;
+        }
+        let hier = |k: usize| self.insts[k].contains('/') && !self.insts[k].contains('\\');
+        (0..self.at.len()).filter(|&j| hier(self.at[j].0) && self.names[j] == pattern).map(|j| self.names[j].clone()).take(1).collect()
     }
 }
 
@@ -2369,6 +2378,10 @@ mod tests {
         assert_eq!(both.path_delays.len(), 2);
         assert_eq!((&both.path_delays[0].from_pins, both.path_delays[0].group.is_none()), (&vec!["a".to_string()], true));
         assert_eq!(both.path_delays[1].group.as_deref(), Some("g"));
+        // a hierarchical database's leaf `u/ff` (plain divider): `u/ff/A` is its pin
+        let hier = netlist(&vyges_loom::netlist::parse_compact("module t (a, y); input a; output y; BUF \\u/ff  (.A(a), .X(y)); endmodule\n").unwrap(), &[lib()]).unwrap();
+        let h = search_sdc_on(&sdc("set_max_delay 1 -from [get_ports a] -to [get_pins u/ff/X]"), &hier, 1e-9, false, false).unwrap();
+        assert_eq!(h.path_delays[0].to_pins, vec!["u/ff/X".to_string()]);
         let none = search_sdc_on(&sdc("set_max_delay 1 -from [get_ports nope] -to [get_pins b/X]"), &nl, 1e-9, false, false).unwrap();
         assert!(none.path_delays.is_empty(), "a -from matching nothing makes no path delay");
     }
