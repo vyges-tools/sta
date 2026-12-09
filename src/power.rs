@@ -235,6 +235,15 @@ pub fn eval_bdd_activity(b: &mut Bdd, f: Edge, pins: &impl InstPins) -> f32 {
 ///   in float; a variable without probabilities is 0;
 /// - the density is the function against itself, over the period, in float.
 pub fn eval_bdd_change_density(b: &Bdd, f: Edge, pins: &impl InstPins) -> Option<f32> {
+    let (probs, period) = eval_bdd_change_probs(b, &[(f, f)], 0.0, pins)?;
+    Some(probs[0] / period)
+}
+
+/// `evalBddChangeProbs` (OpenSTA `97072f9b`): per `(from, to)` pair, the probability that `from`
+/// in the previous period and `to` in the current one differ, with the variables' transition
+/// probabilities over one sampling period — `sample_period` when positive, else the period
+/// [`eval_bdd_change_density`] takes — and that period. `None` as there.
+pub fn eval_bdd_change_probs(b: &Bdd, pairs: &[(Edge, Edge)], sample_period: f32, pins: &impl InstPins) -> Option<(Vec<f32>, f32)> {
     let mut period = f32::INFINITY;
     let mut var_activities = Vec::new();
     for (v, port) in b.vars().iter().enumerate() {
@@ -253,6 +262,9 @@ pub fn eval_bdd_change_density(b: &Bdd, f: Edge, pins: &impl InstPins) -> Option
         var_activities.push((v as u32, activity));
     }
     let (min_period, time_unit) = pins.periods();
+    if sample_period > 0.0 {
+        period = sample_period;
+    }
     if period == f32::INFINITY {
         period = min_period;
     }
@@ -267,7 +279,7 @@ pub fn eval_bdd_change_density(b: &Bdd, f: Edge, pins: &impl InstPins) -> Option
         probs.insert(v, [[1.0 - duty - half, half], [half, duty - half]]);
     }
     let mut cache = HashMap::new();
-    Some(change_prob(b, f, f, &probs, &mut cache) / period)
+    Some((pairs.iter().map(|&(from, to)| change_prob(b, from, to, &probs, &mut cache)).collect(), period))
 }
 
 /// The cofactor of `e` on `v` when `v` is its top variable (the edge's complement carried to the
@@ -353,14 +365,27 @@ fn state_next_cofactors(b: &mut Bdd, f: Edge, iq: Option<&str>, iqn: Option<&str
     out
 }
 
+/// What a register's hold solution samples with (`evalRegHoldActivity`'s arguments): the clock's
+/// density, the register's sampling period, the data's period, and whether the data is launched
+/// in a related sample domain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegSampling {
+    pub clk_density: f32,
+    pub period: f32,
+    pub data_period: f32,
+    pub same_domain: bool,
+}
+
 /// `evalRegHoldActivity`: a register whose next state names its own state (`IQ`, `IQN`) — an
 /// enable flop, `(D&DE) | (IQ&!DE)` — as a two-state process (upstream OpenSTA cc9027d). Each
 /// active edge sets the state with `u = P(next | IQ=0, IQN=1)` and clears it with
 /// `v = 1 - P(next | IQ=1, IQN=0)` (each the duty of the next state's diagram with the state
-/// variables it names restricted, in float). The duty is `u / (u + v)` and the density is
-/// lowered, never raised, to `u v / (u + v) × clock density`; with `u + v = 0` the state never
-/// changes: duty 1/2, density 0. `None` when the next state does not name the state.
-pub fn eval_reg_hold_activity(data: &FuncExpr, iq: Option<&str>, iqn: Option<&str>, clk_density: f32, density: f32, pins: &impl InstPins) -> Option<(f32, f32)> {
+/// variables it names restricted, in float). The duty is `u / (u + v)`. The density is the
+/// sampled load density ([`eval_reg_load_density`], OpenSTA `97072f9b`) when it can be
+/// evaluated, else lowered, never raised, to `u v / (u + v) × clock density`; with `u + v = 0`
+/// the state never changes: duty 1/2, density 0. `None` when the next state does not name the
+/// state.
+pub fn eval_reg_hold_activity(data: &FuncExpr, iq: Option<&str>, iqn: Option<&str>, s: &RegSampling, density: f32, pins: &impl InstPins) -> Option<(f32, f32)> {
     if !(iq.is_some_and(|p| has_port(data, p)) || iqn.is_some_and(|p| has_port(data, p))) {
         return None;
     }
@@ -372,12 +397,64 @@ pub fn eval_reg_hold_activity(data: &FuncExpr, iq: Option<&str>, iqn: Option<&st
     }
     let set = state_duty[0];
     let clear = (1.0 - f64::from(state_duty[1])) as f32;
+    let sampled_density = eval_reg_load_density(&mut b, state_next, s, pins);
     if set + clear > 0.0 {
-        let hold = set * clear / (set + clear) * clk_density;
-        Some((if hold < density { hold } else { density }, set / (set + clear)))
+        let density = if sampled_density >= 0.0 {
+            sampled_density
+        } else {
+            let hold = set * clear / (set + clear) * s.clk_density;
+            if hold < density {
+                hold
+            } else {
+                density
+            }
+        };
+        Some((density, set / (set + clear)))
     } else {
         Some((0.0, 0.5))
     }
+}
+
+/// `evalRegLoadDensity` (OpenSTA `97072f9b`): the next state TOGGLES the state
+/// (`next(0) & !next(1)`), LOADS data (`next(0) == next(1)`, the data `next(0) & next(1)`) or
+/// holds it. The loaded data is a two-state input sampled at the load edges: from the change
+/// probabilities of the pairs (data, data), (data, load), (load, data), (load, load) over the
+/// data's period, its changes between two periods that both load are
+/// `P(data changes) - the periods loading only one with data 1`, per period loading both
+/// (`p_load - P(load changes) / 2`) — clamped to `2 min(duty, 1 - duty)`, or `2 duty (1 - duty)`
+/// when consecutive loads are rarer than 1e-3 of the loads — at the duty `p_data / p_load`;
+/// sampled ([`sampled_change`]) with `p = min(active_edges × data_period × p_load, 1)`. A load
+/// changes the state when the data differs, or when it does not and the state toggled an odd
+/// number of times since (`p_toggle / (p_load + 2 p_toggle)`). The density is
+/// `active_edges × (p_toggle + p_load × load_change)`, in float. -1 when the register has no
+/// sampling period or the change probabilities cannot be evaluated (a clock or missing pin).
+pub fn eval_reg_load_density(b: &mut Bdd, state_next: [Edge; 2], s: &RegSampling, pins: &impl InstPins) -> f32 {
+    let toggle = b.and(state_next[0], bdd::not(state_next[1]));
+    let load_xor = b.xor(state_next[0], state_next[1]);
+    let load = bdd::not(load_xor);
+    let load_data = b.and(state_next[0], state_next[1]);
+    let p_toggle = eval_bdd_duty(b, toggle, pins);
+    let p_load = eval_bdd_duty(b, load, pins);
+    let p_data = eval_bdd_duty(b, load_data, pins);
+    if s.period <= 0.0 {
+        return -1.0;
+    }
+    let Some((probs, _)) = eval_bdd_change_probs(b, &[(load_data, load_data), (load_data, load), (load, load_data), (load, load)], s.data_period, pins) else {
+        return -1.0;
+    };
+    let data_only_prev = (p_data - p_load + probs[1]) / 2.0f32;
+    let data_only_curr = (p_data - p_load + probs[2]) / 2.0f32;
+    let data_change = probs[0] - data_only_prev - data_only_curr;
+    let load_both = p_load - probs[3] / 2.0f32;
+    let data_duty = if p_load > 0.0 { (p_data / p_load).clamp(0.0, 1.0) } else { 0.0 };
+    let max_change = 2.0f32 * data_duty.min(1.0f32 - data_duty);
+    let change = if load_both > 1e-3f32 * p_load { (data_change / load_both).clamp(0.0, max_change) } else { 2.0f32 * data_duty * (1.0f32 - data_duty) };
+    let active_edges = s.clk_density / 2.0f32;
+    let p = (active_edges * s.data_period * p_load).min(1.0f32);
+    let sampled = sampled_change(change, data_duty, p, s.same_domain);
+    let odd_toggles = if p_load + p_toggle > 0.0 { p_toggle / (p_load + 2.0f32 * p_toggle) } else { 0.0 };
+    let load_change = (1.0f32 - odd_toggles) * sampled + odd_toggles * (1.0f32 - sampled);
+    active_edges * (p_toggle + p_load * load_change)
 }
 
 /// A register output pin is queued after its state is set when its function names the state
@@ -1058,7 +1135,8 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
         let mut out_duty = in_duty;
         if let Some(data) = data {
             let view = InstView { p: self, inst: i };
-            if let Some((density, duty)) = eval_reg_hold_activity(data, seq.output.as_deref(), seq.output_inv.as_deref(), clk_density, out_density, &view) {
+            let sampling = RegSampling { clk_density, period, data_period, same_domain };
+            if let Some((density, duty)) = eval_reg_hold_activity(data, seq.output.as_deref(), seq.output_inv.as_deref(), &sampling, out_density, &view) {
                 (out_density, out_duty) = (density, duty);
             }
         }
@@ -1757,20 +1835,56 @@ mod tests {
         assert!(!d(None, &[]).related(&d(None, &[])), "an unresolved clock relates to nothing");
     }
 
+    /// The pins with the register state `IQ` an internal port (no activity yet).
+    fn with_state(mut p: Pins) -> Pins {
+        p.internal.insert("IQ", Activity::UNKNOWN);
+        p
+    }
+
+    fn sampling(clk_density: f32) -> RegSampling {
+        RegSampling { clk_density, period: 1.0, data_period: 1.0, same_domain: false }
+    }
+
     // An enable flop's next state (D & DE) | (IQ & !DE): set with u = P(D) P(DE), cleared with
-    // v = P(!D) P(DE); duty u / (u + v) = P(D), density at most u v / (u + v) × clock.
+    // v = P(!D) P(DE); duty u / (u + v) = P(D). With a clock among the inputs (no change
+    // probabilities) the density is at most u v / (u + v) × clock.
     #[test]
     fn an_enable_flop_holds_its_state() {
         let p = pins(&[("D", 1e7, 0.5), ("DE", 1e7, 0.25)]);
-        let (density, duty) = eval_reg_hold_activity(&f("(D & DE) | (IQ & !DE)"), Some("IQ"), Some("IQN"), 2e8, 1e9, &p).unwrap();
+        let (density, duty) = eval_reg_hold_activity(&f("(D & DE) | (IQ & !DE)"), Some("IQ"), Some("IQN"), &sampling(2e8), 1e9, &p).unwrap();
         assert_eq!(duty, 0.5);
         assert_eq!(density, 0.125 * 0.125 / 0.25 * 2e8);
         // never raised
-        assert_eq!(eval_reg_hold_activity(&f("(D & DE) | (IQ & !DE)"), Some("IQ"), Some("IQN"), 2e8, 1e6, &p).unwrap().0, 1e6);
+        assert_eq!(eval_reg_hold_activity(&f("(D & DE) | (IQ & !DE)"), Some("IQ"), Some("IQN"), &sampling(2e8), 1e6, &p).unwrap().0, 1e6);
         // a state that never changes: IQ alone
-        assert_eq!(eval_reg_hold_activity(&f("IQ"), Some("IQ"), Some("IQN"), 2e8, 1e6, &p), Some((0.0, 0.5)));
+        assert_eq!(eval_reg_hold_activity(&f("IQ"), Some("IQ"), Some("IQN"), &sampling(2e8), 1e6, &p), Some((0.0, 0.5)));
         // a plain flop: not a hold
-        assert_eq!(eval_reg_hold_activity(&f("D"), Some("IQ"), Some("IQN"), 2e8, 1e6, &p), None);
+        assert_eq!(eval_reg_hold_activity(&f("D"), Some("IQ"), Some("IQN"), &sampling(2e8), 1e6, &p), None);
+    }
+
+    // Rule (`evalRegLoadDensity`, OpenSTA 97072f9b): an enable flop LOADS D when DE is 1. D and DE
+    // at duty 1/2 changing 0.1 per period: the loaded data changes between consecutive loads
+    // 0.1 of the time (P(D & DE changes) 0.095, less the periods loading once with D at 1,
+    // 0.025 each way, over the periods loading in both, 0.45), sampled in half the periods:
+    // 0.1 / (0.5 + 0.5 × 0.2) per load, so one active edge per period gives 0.5 × 1/6 — where the
+    // hold bound gives 0.25 × 0.25 / 0.5 × 2 = 0.25. Without a sampling period: the bound.
+    #[test]
+    fn an_enable_flop_samples_its_data_at_the_loads() {
+        let p = with_state(sampled(&[("D", 0.1, 0.5), ("DE", 0.1, 0.5)]));
+        let (density, duty) = eval_reg_hold_activity(&f("(D & DE) | (IQ & !DE)"), Some("IQ"), Some("IQN"), &sampling(2.0), 1.0, &p).unwrap();
+        assert_eq!(duty, 0.5);
+        assert!((density - 0.5 / 6.0).abs() < 1e-6, "{density}");
+        let none = RegSampling { period: 0.0, ..sampling(2.0) };
+        assert_eq!(eval_reg_hold_activity(&f("(D & DE) | (IQ & !DE)"), Some("IQ"), Some("IQN"), &none, 1.0, &p).unwrap().0, 0.25);
+    }
+
+    // Rule (`evalRegLoadDensity`): a toggle flop (IQ ^ T) changes at every active edge with T at
+    // 1 — the density can be RAISED above the value on entry (0.3 per active edge, not 0.01).
+    #[test]
+    fn a_toggle_flop_changes_at_every_toggle() {
+        let p = with_state(sampled(&[("T", 0.1, 0.3)]));
+        let (density, _) = eval_reg_hold_activity(&f("IQ ^ T"), Some("IQ"), Some("IQN"), &sampling(2.0), 0.01, &p).unwrap();
+        assert!((density - 0.3).abs() < 1e-6, "{density}");
     }
 
     const MACRO_LIB: &str = r#"library (t) {
@@ -2095,6 +2209,17 @@ mod tests {
       timing () { related_pin : "CLK"; timing_type : rising_edge; timing_sense : non_unate;
         cell_rise (scalar) { values ("0.1"); } rise_transition (scalar) { values ("0.05"); }
         cell_fall (scalar) { values ("0.1"); } fall_transition (scalar) { values ("0.05"); } } } }
+  cell (jkff) { area : 6;
+    ff (IQ, IQN) { clocked_on : "CLK"; next_state : "(J&!IQ) | (!K&IQ)"; }
+    pin (CLK) { direction : input; clock : true; capacitance : 0.001; }
+    pin (J) { direction : input; capacitance : 0.001;
+      timing () { related_pin : "CLK"; timing_type : setup_rising; rise_constraint (scalar) { values ("0.05"); } fall_constraint (scalar) { values ("0.05"); } } }
+    pin (K) { direction : input; capacitance : 0.001;
+      timing () { related_pin : "CLK"; timing_type : setup_rising; rise_constraint (scalar) { values ("0.05"); } fall_constraint (scalar) { values ("0.05"); } } }
+    pin (Q) { direction : output; function : "IQ";
+      timing () { related_pin : "CLK"; timing_type : rising_edge; timing_sense : non_unate;
+        cell_rise (scalar) { values ("0.1"); } rise_transition (scalar) { values ("0.05"); }
+        cell_fall (scalar) { values ("0.1"); } fall_transition (scalar) { values ("0.05"); } } } }
   cell (dlclkp) { area : 8; clock_gating_integrated_cell : "latch_posedge";
     pin (CLK) { direction : input; clock : true; clock_gate_clock_pin : true; capacitance : 0.001; }
     pin (GATE) { direction : input; clock_gate_enable_pin : true; capacitance : 0.001;
@@ -2297,6 +2422,75 @@ mod tests {
             &act,
             &[("icg1/GCLK", 1.5e9, 0.375), ("s1/Q", 9.375e7, 0.5), ("s2/Q", 8.82353e7, 0.5), ("icg3/GCLK", 1e9, 0.25), ("t1/Q", 8.33333e7, 0.5), ("t2/Q", 7.14286e7, 0.5), ("t2/Q_N", 7.14286e7, 0.5), ("ga5/X", 1e8, 0.5), ("icg5/GCLK", 1e9, 0.25), ("u5/Q", 8.33333e7, 0.5), ("u6/Q", 7.14286e7, 0.5)],
         );
+    }
+
+
+    // Rule (`evalRegLoadDensity` with the sample domains, values from the b6cfa691 reference): a
+    // chain of enable flops on one enable samples random port data at half the loads, and each
+    // later stage (same clock, same enable root) sees every change of the one before (8.33e7).
+    #[test]
+    fn enable_flops_on_one_enable_see_every_change_of_each_other() {
+        let nl = sample_design(
+            &[("clk", In), ("x", In), ("en", In), ("q", Out)],
+            &[
+                ("e0", "edfxtp", &[("CLK", "clk"), ("D", "x"), ("DE", "en"), ("Q", "p1")]),
+                ("e1", "edfxtp", &[("CLK", "clk"), ("D", "p1"), ("DE", "en"), ("Q", "p2")]),
+                ("e2", "edfxtp", &[("CLK", "clk"), ("D", "p2"), ("DE", "en"), ("Q", "p3")]),
+                ("e3", "edfxtp", &[("CLK", "clk"), ("D", "p3"), ("DE", "en"), ("Q", "q")]),
+            ],
+        );
+        let act = sample_activities(&nl, &[("clk", 1e-9)]);
+        assert_activities(&act, &[("e0/Q", 8.33334e7, 0.5), ("e1/Q", 8.33334e7, 0.5), ("e2/Q", 8.33334e7, 0.5), ("e3/Q", 8.33335e7, 0.5)]);
+    }
+
+    // Rule (`regSampleDomain`: the root drivers of the inputs that HOLD the state are enables):
+    // rb loads on en & m, ra on en — they share the root en, so ra samples rb's data as
+    // synchronous (6.25e7) and rb2 ra2's (8.33e7).
+    #[test]
+    fn enable_flops_sharing_an_enable_root_are_related() {
+        let nl = sample_design(
+            &[("clk", In), ("x", In), ("en", In), ("m", In), ("q1", Out), ("q2", Out)],
+            &[
+                ("ea", "and2", &[("A", "en"), ("B", "m"), ("X", "en_m")]),
+                ("rb", "edfxtp", &[("CLK", "clk"), ("D", "x"), ("DE", "en_m"), ("Q", "b1")]),
+                ("ra", "edfxtp", &[("CLK", "clk"), ("D", "b1"), ("DE", "en"), ("Q", "q1")]),
+                ("ra2", "edfxtp", &[("CLK", "clk"), ("D", "x"), ("DE", "en"), ("Q", "b2")]),
+                ("rb2", "edfxtp", &[("CLK", "clk"), ("D", "b2"), ("DE", "en_m"), ("Q", "q2")]),
+            ],
+        );
+        let act = sample_activities(&nl, &[("clk", 1e-9)]);
+        assert_activities(&act, &[("ea/X", 9.5e7, 0.25), ("rb/Q", 6.25e7, 0.5), ("ra/Q", 6.25e7, 0.5), ("ra2/Q", 8.33334e7, 0.5), ("rb2/Q", 8.33334e7, 0.5)]);
+    }
+
+
+    // Rule (`evalBddChangeProbs` over the DATA's period; `regSampleDomain`): s0 on a 4 ns clock
+    // loads port data whose changes are counted per 4 ns (its own period), not per the fastest
+    // clock's 1 ns (5.56e7); f2 loads on en2 the data f1 loaded on en1 — independent enable
+    // roots, not related: random data (7.14e7).
+    #[test]
+    fn enable_flops_sample_over_their_data_period_and_own_enables() {
+        let nl = sample_design(
+            &[("clka", In), ("clkb", In), ("x", In), ("en", In), ("en1", In), ("en2", In), ("qa", Out), ("qs", Out), ("q2", Out)],
+            &[
+                ("pa", "dfxtp", &[("CLK", "clka"), ("D", "x"), ("Q", "qa")]),
+                ("s0", "edfxtp", &[("CLK", "clkb"), ("D", "x"), ("DE", "en"), ("Q", "qs")]),
+                ("f1", "edfxtp", &[("CLK", "clka"), ("D", "x"), ("DE", "en1"), ("Q", "b1")]),
+                ("f2", "edfxtp", &[("CLK", "clka"), ("D", "b1"), ("DE", "en2"), ("Q", "q2")]),
+            ],
+        );
+        let act = sample_activities(&nl, &[("clka", 1e-9), ("clkb", 4e-9)]);
+        assert_activities(&act, &[("pa/Q", 1e8, 0.5), ("s0/Q", 5.55556e7, 0.5), ("f1/Q", 8.33334e7, 0.5), ("f2/Q", 7.14286e7, 0.5)]);
+    }
+
+
+    // Rule (`evalRegLoadDensity`: a load after an odd number of toggles changes the state when
+    // the data does NOT differ): a JK flop toggles on J & K (1/4), loads J on J != K (1/2) and
+    // holds otherwise; the reference's density is 3.81e8 per 1e9 active edges.
+    #[test]
+    fn a_jk_flop_mixes_toggles_and_loads() {
+        let nl = sample_design(&[("clk", In), ("j", In), ("k", In), ("q", Out)], &[("r", "jkff", &[("CLK", "clk"), ("J", "j"), ("K", "k"), ("Q", "q")])]);
+        let act = sample_activities(&nl, &[("clk", 1e-9)]);
+        assert_activities(&act, &[("r/Q", 3.80952e8, 0.5)]);
     }
 
 }
