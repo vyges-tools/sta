@@ -330,14 +330,29 @@ pub fn clock_gate_test_duty(duties: &[Option<f32>]) -> f32 {
 }
 
 /// `maxPropagatedDensity`: a propagated activity on a driver pin is at most one transition per
-/// launching clock period, two on a clock pin (float); unbounded without clocks (upstream OpenSTA
-/// cc9027d: the slew bound still allows hundreds per period). Loads copy their driver's.
-pub fn max_propagated_density(launch_period: f32, is_clock: bool) -> f32 {
-    if launch_period <= 0.0 {
-        return f32::INFINITY;
-    }
+/// launching clock period, two on a clock pin (float). Loads copy their driver's. With no
+/// launching clock the period is ONE TIME UNIT (`time_unit`, the library's, in seconds: the
+/// sampling period of the change density and of the default input activity) — OpenSTA `4a7cdc0`
+/// in the b6cfa691 pin; before it, no bound.
+pub fn max_propagated_density(launch_period: f32, is_clock: bool, time_unit: f32) -> f32 {
+    let period = if launch_period <= 0.0 { time_unit } else { launch_period };
     let transitions_per_period: f32 = if is_clock { 2.0 } else { 1.0 };
-    transitions_per_period / launch_period
+    transitions_per_period / period
+}
+
+/// `Power::getAvgRfSlew` for one pin: the mean of its rise and fall slews at the power scene's MAX
+/// (`getSlew`: an ideal clock pin's ideal clock slew instead, `ideal_clock_slew` `[rise, fall]`),
+/// the sum in float, halved in double, narrowed.
+pub fn avg_rf_slew(slew: &[[f32; 2]; 2], ideal_clock_slew: Option<[f32; 2]>) -> f32 {
+    use crate::liberty::{FALL, MAX, RISE};
+    let [rise, fall] = ideal_clock_slew.unwrap_or([slew[RISE][MAX], slew[FALL][MAX]]);
+    (f64::from(rise + fall) / 2.0) as f32
+}
+
+/// The warning the reference logs once (per power object) when the propagation limited some
+/// driver's activity to 1/slew, naming the LAST pin limited (OpenSTA `9940386`, STA-2403).
+pub fn slew_limit_warning(pin: &str) -> String {
+    format!("[WARNING STA-2403] propagated activity limited to 1/slew on some pins, e.g. {pin}.")
 }
 
 /// A clock's activity (`findActivity` on a clock pin): two transitions per period, at the duty
@@ -387,8 +402,9 @@ pub struct ActivityInputs<'x> {
     pub is_clock: &'x [bool],
     /// The activity of the fastest clock among the pin's arrivals (`findClk`), for a clock pin.
     pub clock: &'x [Option<Activity>],
-    /// `getMinRfSlew`: over the analysis points, the least of (rise + fall) / 2.
-    pub min_rf_slew: &'x [f32],
+    /// `getAvgRfSlew` of the vertex's pin in the power scene ([`avg_rf_slew`]): the 1/slew bound
+    /// on a propagated driver's density.
+    pub avg_rf_slew: &'x [f32],
     /// The period of the fastest clock among the vertex's arrivals (`findClk`), any pin; `None`
     /// without one.
     pub clk_period: &'x [Option<f32>],
@@ -411,6 +427,9 @@ pub struct Activities {
     /// Registers still changed after the last pass allowed ([`MAX_ACTIVITY_PASSES`]): the
     /// reference warns once (`STA-2402`, [`NOT_CONVERGED`]).
     pub not_converged: bool,
+    /// The last driver whose propagated density was limited to 1/slew: the reference warns once
+    /// naming it ([`slew_limit_warning`]).
+    pub slew_limited_pin: Option<usize>,
     pub trace: Vec<String>,
 }
 
@@ -769,17 +788,22 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
     /// say whether it moved by more than the tolerance or changed origin.
     fn set_activity_check(&mut self, v: usize, mut a: Activity) -> bool {
         let is_driver = self.is_driver(v);
-        // the pin's: `getMinRfSlew` reads its first vertex
+        // the pin's: `getAvgRfSlew` reads its load (first) vertex
         let v = self.pin_key[v];
-        let slew = self.inp.min_rf_slew[v];
-        let max_density = if slew > 0.0 { (1.0 / f64::from(slew)) as f32 } else { f32::INFINITY };
-        if a.density > max_density {
-            a.density = max_density;
-        }
+        let slew = self.inp.avg_rf_slew[v];
+        // Only a PROPAGATED activity on a DRIVER is bounded (an annotated or seeded one is not, a
+        // load copies its driver's): first by its launching period, then by 1/slew, a slew of
+        // 0 or infinity not bounding (OpenSTA `604820b` / `55d8e4c` / `9514037`; before them every
+        // pin took 1/its least slew, ahead of the period bound). The 1/slew test is in double.
         if a.origin == Origin::Propagated && is_driver {
-            let max_prop_density = max_propagated_density(self.launch_clk_period(v), self.inp.is_clock[v]);
+            let max_prop_density = max_propagated_density(self.launch_clk_period(v), self.inp.is_clock[v], self.inp.time_unit);
             if a.density > max_prop_density {
                 a.density = max_prop_density;
+            }
+            let inf = crate::fuzzy::equal(slew, 1e30) || crate::fuzzy::equal(slew, -1e30);
+            if slew > 0.0 && !inf && f64::from(a.density) > 1.0 / f64::from(slew) {
+                a.density = (1.0 / f64::from(slew)) as f32;
+                self.act.slew_limited_pin = Some(v);
             }
         }
         let prev = self.act.pin[v].unwrap_or(Activity::UNKNOWN);
@@ -1607,7 +1631,7 @@ mod tests {
         let level = g.levels().unwrap();
         let (f, none, zero) = (vec![false; n], vec![None; n], vec![0.0; n]);
         let clk = vec![clk_period; n];
-        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &f, clock: &none, min_rf_slew: &zero, clk_period: &clk, constant: &vec![None; n], min_period, time_unit: 1e-9 };
+        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &f, clock: &none, avg_rf_slew: &zero, clk_period: &clk, constant: &vec![None; n], min_period, time_unit: 1e-9 };
         ensure_activities(g, &inp).unwrap()
     }
 
@@ -1641,7 +1665,7 @@ mod tests {
         let mut is_clock = f.clone();
         is_clock[at("u/A")] = true;
         let clk = vec![Some(2e-8); n];
-        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &is_clock, clock: &none, min_rf_slew: &zero, clk_period: &clk, constant: &none.iter().map(|_| None).collect::<Vec<_>>(), min_period: 0.0, time_unit: 1e-9 };
+        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &is_clock, clock: &none, avg_rf_slew: &zero, clk_period: &clk, constant: &none.iter().map(|_| None).collect::<Vec<_>>(), min_period: 0.0, time_unit: 1e-9 };
         let act = ensure_activities(&g, &inp).unwrap();
         let d = |v: &str| act.pin[at(v)].unwrap().density;
         assert_eq!((d("m/Q"), d("u/A")), (1e8, 1e8), "seeded, then a load: not bounded");
@@ -1707,13 +1731,42 @@ mod tests {
     }
 
     // A propagated driver's density is at most one transition per launching period, two on a
-    // clock pin; no clock, no bound.
+    // clock pin. Rule (`maxPropagatedDensity` at the b6cfa691 pin, OpenSTA `4a7cdc0`): with no
+    // launching clock the period is one time unit (here 1 ns: 1e9 per second), not unbounded.
     #[test]
     fn propagated_density_is_bounded_by_the_launching_period() {
-        assert_eq!(max_propagated_density(1e-8, false), 1e8);
-        assert_eq!(max_propagated_density(1e-8, true), 2e8);
-        assert_eq!(max_propagated_density(4.0, false), 0.25);
-        assert_eq!(max_propagated_density(0.0, false), f32::INFINITY);
+        assert_eq!(max_propagated_density(1e-8, false, 1e-9), 1e8);
+        assert_eq!(max_propagated_density(1e-8, true, 1e-9), 2e8);
+        assert_eq!(max_propagated_density(4.0, false, 1e-9), 0.25);
+        assert_eq!(max_propagated_density(0.0, false, 1e-9), 1e9);
+        assert_eq!(max_propagated_density(0.0, true, 1e-12), 2e12);
+    }
+
+    // Rule (`setActivityCheck` at the b6cfa691 pin, OpenSTA `604820b` / `55d8e4c` / `9514037`):
+    // the 1/slew bound applies to a PROPAGATED activity on a DRIVER only, after the period bound,
+    // at the pin's mean rise/fall slew; the last pin it limits is kept for warning STA-2403. Every
+    // pin at slew 1 us (1/slew 1e6) and input density 1e7: the seeded macro output and the
+    // inverter's input (a load) keep 1e7, the inverter's output is limited to 1e6. (Before: every
+    // pin was bounded by its own least slew, so the seeded output was 1e6 too.)
+    #[test]
+    fn only_a_propagated_driver_is_bounded_by_its_slew() {
+        let libs = [crate::liberty::Library::read(&crate::liberty_parse::parse(MACRO_LIB).unwrap()).unwrap()];
+        let nl = macro_chain();
+        let g = Graph::build(&libs, &nl).unwrap();
+        let n = g.vertices.len();
+        let at = |n: &str| (0..g.vertices.len()).position(|v| g.vname(v) == n).unwrap();
+        let level = g.levels().unwrap();
+        let (f, none, slew) = (vec![false; n], vec![None; n], vec![1e-6f32; n]);
+        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &f, clock: &none, avg_rf_slew: &slew, clk_period: &vec![None; n], constant: &vec![None; n], min_period: 1e-8, time_unit: 1e-9 };
+        let act = ensure_activities(&g, &inp).unwrap();
+        let d = |v: &str| act.pin[at(v)].unwrap().density;
+        assert_eq!((d("m/Q"), d("u/A")), (1e7, 1e7), "seeded, then a load: not bounded by the slew");
+        assert_eq!(d("u/Y"), 1e6);
+        assert_eq!(act.slew_limited_pin, Some(at("u/Y")));
+        assert_eq!(slew_limit_warning("u/Y"), "[WARNING STA-2403] propagated activity limited to 1/slew on some pins, e.g. u/Y.");
+        // the mean of the max slews, an ideal clock's slew instead
+        assert_eq!(avg_rf_slew(&[[1.0, 2.0], [3.0, 5.0]], None), 3.5);
+        assert_eq!(avg_rf_slew(&[[1.0, 2.0], [3.0, 5.0]], Some([0.5, 1.5])), 1.0);
     }
 
     // The sensitizing duty of A in A&B is B's duty.
