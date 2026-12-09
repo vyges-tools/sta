@@ -426,6 +426,51 @@ fn expanded_ports(s: &vyges_loom::sdc::Sdc, nl: &Netlist, notes: &mut Vec<String
     Ok(s)
 }
 
+/// `-from [all_registers]` (no options) in the exceptions, as the pins it starts paths at:
+/// every register clock pin on a net. Rules: `all_registers` with no options is every leaf
+/// instance with a register clock pin (`LibertyPort::isRegClk`: the from port of a clock-to-Q or
+/// enable-to-Q arc), and a `-from` naming an instance matches a path whose start pin is on it
+/// (`Sdc::exceptionFromStates`, instances after pins) — a register's paths start at its clock
+/// pin. The reference's `write_sdc` writes this collection back since OpenSTA `842c479`. A `-to`
+/// or `-through` on it, or an option, stays refused (an instance `-to` matches its input pins).
+/// Needs the libraries: [`crate::scenes::mode_search_sdc`] callers apply it first.
+pub fn registers_expanded(s: &mut vyges_loom::sdc::Sdc, nl: &Netlist, libs: &[Library]) {
+    let is_reg_clk = |cell: &str, port: &str| link_cell(libs, cell).is_some_and(|c| c.arc_sets.iter().any(|a| a.from == port && matches!(a.role, crate::liberty::Role::RegClkToQ | crate::liberty::Role::LatchEnToQ)));
+    let mut at: Vec<(usize, usize, String)> = Vec::new();
+    for net in &nl.nets {
+        for c in &net.pins {
+            if let Conn::Inst(i, port) = c {
+                let cell = &nl.insts[*i].1;
+                if is_reg_clk(cell, port) {
+                    let order = link_cell(libs, cell).and_then(|c| c.ports.iter().position(|p| &p.name == port)).unwrap_or(usize::MAX);
+                    at.push((*i, order, format!("{}/{port}", nl.insts[*i].0)));
+                }
+            }
+        }
+    }
+    at.sort();
+    at.dedup();
+    let pins: Vec<String> = at.into_iter().map(|(_, _, n)| n).collect();
+    fn expand(o: &mut vyges_loom::sdc::Objects, pins: &[String]) {
+        if matches!(o.accessor.as_str(), "list" | "concat") {
+            o.items.iter_mut().for_each(|x| expand(x, pins));
+            o.names = o.items.iter().flat_map(|x| x.names.clone()).collect();
+        } else if o.accessor == "all_registers" && o.flags.is_empty() && o.keys.is_empty() {
+            o.accessor = "get_pins".into();
+            o.names = pins.to_vec();
+        }
+    }
+    for e in &mut s.exceptions {
+        e.args.iter_mut().filter(|(f, _)| f == "-from").for_each(|(_, o)| expand(o, &pins));
+    }
+    for x in &mut s.other_exceptions {
+        x.args.iter_mut().filter(|(f, _)| f == "-from").for_each(|(_, o)| expand(o, &pins));
+    }
+    for d in &mut s.path_delays {
+        d.objects.iter_mut().filter(|(f, _)| f == "-from").for_each(|(_, o)| expand(o, &pins));
+    }
+}
+
 /// The constraints a standalone timer applies, from loom's SDC: the clocks, I/O delays and path
 /// delays the search reads ([`search_sdc_on`], clocks ideal unless `set_propagated_clock` names
 /// them) and the loads, slews and drives delay calculation reads ([`sdc_env`]) — or Err naming
@@ -558,6 +603,7 @@ pub(crate) fn constraints_mode(s: &vyges_loom::sdc::Sdc, nl: &Netlist, libs: &[L
         notes.push("set_max_capacitance: a design-rule limit, read and not checked".into());
     }
     let mut s = expanded_ports(s, nl, &mut notes)?;
+    registers_expanded(&mut s, nl, libs);
     let lib0 = libs.first().ok_or("constraints before any liberty library")?;
     let (sdc, derates) = mode_search(&mut s, nl, lib0.time_scale, false, &mut notes)?;
     let mut env = sdc_env(&s, libs, nl)?;
@@ -2422,6 +2468,48 @@ mod tests {
     /// delay-calculation environment carries each clock's slews as its commands left them, with
     /// the clock's source pins; a virtual clock takes none (Warning 419) and a clock no command
     /// names is absent.
+    /// Rules (`all_registers` = every instance with a register clock pin; an instance `-from`
+    /// matches a path start pin on it, `Sdc::exceptionFromStates`; written back by the
+    /// reference's `write_sdc` since OpenSTA `842c479`): `-from [all_registers]` is the registers'
+    /// clock pins, in instance order, inside a `[list …]` too, for false, multicycle, group and
+    /// path-delay commands; `-to [all_registers]` and an option stay refused.
+    #[test]
+    fn from_all_registers_is_every_register_clock_pin() {
+        let lib = r#"library (t) { time_unit : "1ns"; capacitive_load_unit (1, pf);
+          cell (buf) { pin (A) { direction : input; capacitance : 0.001; }
+            pin (X) { direction : output; function : "A"; timing () { related_pin : "A"; } } }
+          cell (dff) { ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; }
+            pin (CK) { direction : input; capacitance : 0.001; clock : true; }
+            pin (D) { direction : input; capacitance : 0.001; timing () { related_pin : "CK"; timing_type : setup_rising; } }
+            pin (Q) { direction : output; function : "IQ"; timing () { related_pin : "CK"; timing_type : rising_edge; } } } }"#;
+        let libs = vec![Library::read(&crate::liberty_parse::parse(lib).unwrap()).unwrap()];
+        let i = |k: usize, p: &str| Conn::Inst(k, p.into());
+        let net = |n: &str, pins: Vec<Conn>| Net { name: n.into(), pins }.into();
+        let nl = Netlist {
+            insts: vec![crate::netlist::inst("r2", "dff"), crate::netlist::inst("b", "buf"), crate::netlist::inst("r1", "dff")],
+            ports: vec![("ck".into(), PortDir::Input), ("a".into(), PortDir::Input), ("y".into(), PortDir::Output)],
+            nets: vec![
+                net("ck", vec![Conn::Port(0), i(2, "CK"), i(0, "CK")]),
+                net("a", vec![Conn::Port(1), i(2, "D")]),
+                net("m", vec![i(2, "Q"), i(1, "A")]),
+                net("n", vec![i(1, "X"), i(0, "D")]),
+                net("y", vec![i(0, "Q"), Conn::Port(2)]),
+            ],
+        };
+        let read = |line: &str| {
+            let s = vyges_loom::sdc::Sdc::parse(&format!("create_clock -name c -period 2 [get_ports ck]\n{line}\n")).unwrap();
+            constraints(&s, &nl, &libs).map(|(sdc, _, _)| sdc.path_delays)
+        };
+        let regs = ["r2/CK", "r1/CK"];
+        for line in ["set_false_path -setup -from [all_registers] -to [get_ports y]", "set_multicycle_path 2 -from [all_registers]", "group_path -name g -from [list [all_registers]]", "set_max_delay 1 -ignore_clock_latency -from [all_registers] -to [get_pins r2/D]"] {
+            let pds = read(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(pds.len(), 1, "{line}");
+            assert_eq!(pds[0].from_pins, regs, "{line}");
+        }
+        assert!(read("set_false_path -to [all_registers]").is_err(), "an instance -to: refused");
+        assert!(read("set_false_path -from [all_registers -clock c]").is_err(), "an option: refused");
+    }
+
     #[test]
     fn sdc_env_carries_each_clocks_transition() {
         use crate::liberty::{FALL, MAX, MIN, RISE};
