@@ -256,6 +256,37 @@ impl Bdd {
         self.xor(f1, f0)
     }
 
+    /// `Cudd_SupportIndex`: per variable (by index, every variable the manager has), whether the
+    /// function depends on it.
+    pub fn support(&self, f: Edge) -> Vec<bool> {
+        let mut on = vec![false; self.vars.len()];
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![regular(f)];
+        while let Some(e) = stack.pop() {
+            if self.is_constant(e) || !seen.insert(e) {
+                continue;
+            }
+            on[self.var(e) as usize] = true;
+            stack.push(regular(self.then_child(e)));
+            stack.push(regular(self.else_child(e)));
+        }
+        on
+    }
+
+    /// `Cudd_bddCompose`: the function with variable `v` replaced by the function `g`,
+    /// `g ? f|v=1 : f|v=0`. The diagram is canonical, so this is the reference's edge for the same
+    /// variable order; `f` itself when `v` is not in its support.
+    pub fn compose(&mut self, f: Edge, v: u32, g: Edge) -> Edge {
+        let f1 = self.restrict(f, v, true);
+        let f0 = self.restrict(f, v, false);
+        if f1 == f0 {
+            return f;
+        }
+        let t = self.and(g, f1);
+        let e = self.and(not(g), f0);
+        self.or(t, e)
+    }
+
     /// Whether the edge is the regular form of its node (for tests and walkers).
     pub fn is_regular(e: Edge) -> bool {
         e == regular(e)
@@ -319,6 +350,21 @@ mod tests {
         let (mut b, f) = bdd("A");
         let _ = b.ensure_var("Z");
         assert_eq!(b.boolean_diff(f, 1), ZERO);
+    }
+
+    // Compose replaces a variable by a function; the support names the variables a function
+    // depends on, by index.
+    #[test]
+    fn compose_and_support() {
+        let (mut b, f) = bdd("A & Y");
+        let g = b.add(&FuncExpr::parse("B | C").unwrap());
+        let y = b.var_index("Y").unwrap();
+        assert_eq!(b.support(f), [true, true, false, false]);
+        let c = b.compose(f, y, g);
+        let want = b.add(&FuncExpr::parse("A & (B | C)").unwrap());
+        assert_eq!(c, want);
+        assert_eq!(b.support(c), [true, false, true, true]);
+        assert_eq!(b.compose(c, y, g), c, "a variable outside the support changes nothing");
     }
 
     // Constants: `1` is one, `0` is zero, a missing side takes the other.

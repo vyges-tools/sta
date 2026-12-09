@@ -82,6 +82,59 @@ pub trait InstPins {
     fn pin_launch(&self, port: &str) -> Option<(bool, f32)>;
     /// `clockMinPeriod` (0 without clocks), then the time unit.
     fn periods(&self) -> (f32, f32);
+    /// `Power::whenBdd`'s `canSubstitute`: the function a power group's `when` reads in place of
+    /// the instance's output `port` — `None` unless the port is an output (not tristate, not
+    /// bidirect) with a function that names neither itself nor an internal (state) port, and its
+    /// pin is not held constant.
+    fn substitutable_function(&self, _port: &str) -> Option<FuncExpr> {
+        None
+    }
+    /// `LibertyCell::portBitCount`: bounds the substitution passes.
+    fn port_bit_count(&self) -> usize {
+        0
+    }
+}
+
+/// `Power::whenBdd` (OpenSTA `9b2492c` / `618fc25` / `99ef3ac` / `69f3312`, in the b6cfa691 pin):
+/// a power group's `when` with each output the instance can substitute
+/// ([`InstPins::substitutable_function`]) replaced by its function, pass after pass until nothing
+/// changes (a function may name another output), at most `port_bit_count + 1` passes. In a pass
+/// the manager's variables are taken in port NAME order, each one the `when` depends on (as the
+/// pass began) composed with its function's diagram, made in the same manager (its new ports
+/// numbered after the others). A sequential output (`Q = IQ`) keeps its pin's activity.
+pub fn when_bdd(b: &mut Bdd, when: &FuncExpr, pins: &impl InstPins) -> Edge {
+    let mut f = b.add(when);
+    let mut can: HashMap<String, Option<FuncExpr>> = HashMap::new();
+    let mut passes = pins.port_bit_count() + 1;
+    let mut changed = true;
+    while changed && passes > 0 {
+        changed = false;
+        passes -= 1;
+        let mut vars: Vec<(String, u32)> = b.vars().iter().enumerate().map(|(k, p)| (p.clone(), k as u32)).collect();
+        vars.sort_by(|x, y| x.0.as_bytes().cmp(y.0.as_bytes()));
+        let support = b.support(f);
+        for (port, v) in vars {
+            if !support[v as usize] {
+                continue;
+            }
+            let Some(func) = can.entry(port.clone()).or_insert_with(|| pins.substitutable_function(&port)).clone() else { continue };
+            let g = b.add(&func);
+            let composed = b.compose(f, v, g);
+            if composed != f {
+                changed = true;
+            }
+            f = composed;
+        }
+    }
+    f
+}
+
+/// `Power::whenDuty`: the probability of a `when` with the instance's outputs substituted
+/// ([`when_bdd`]), in a manager of its own.
+pub fn when_duty(when: &FuncExpr, pins: &impl InstPins) -> f32 {
+    let mut b = Bdd::default();
+    let f = when_bdd(&mut b, when, pins);
+    eval_bdd_duty(&b, f, pins)
 }
 
 /// `evalActivity`: the activity a function gives at one instance.
@@ -99,7 +152,8 @@ pub fn eval_activity(expr: &FuncExpr, pins: &impl InstPins) -> Activity {
 
 /// `evalDiffDuty`: the duty of the function's Boolean difference on `port` — the probability the
 /// function is sensitive to it — and, with a `when`, while the `when` holds (upstream OpenSTA
-/// cc9027d: the difference AND the `when`, its new ports numbered after the function's).
+/// cc9027d: the difference AND the `when`, its new ports numbered after the function's; the
+/// `when` with the instance's outputs substituted, [`when_bdd`]).
 pub fn eval_diff_duty(expr: &FuncExpr, port: &str, when: Option<&FuncExpr>, pins: &impl InstPins) -> f32 {
     let (mut b, f) = Bdd::of(expr);
     let Some(v) = b.var_index(port) else {
@@ -109,7 +163,7 @@ pub fn eval_diff_duty(expr: &FuncExpr, port: &str, when: Option<&FuncExpr>, pins
     };
     let mut diff = b.boolean_diff(f, v);
     if let Some(when) = when {
-        let w = b.add(when);
+        let w = when_bdd(&mut b, when, pins);
         diff = b.and(diff, w);
     }
     eval_bdd_duty(&b, diff, pins)
@@ -1022,9 +1076,20 @@ fn is_any_input(d: Direction) -> bool {
 
 /// `findExprOutPort`: the first port the expression names (left before right) that is an output.
 /// The weight of an input pin's internal power group: the probability of its `when`
-/// (`evalActivity(when).duty`), 1 without one.
+/// ([`when_duty`]: the instance's outputs substituted), 1 without one.
 pub fn input_group_duty(when: Option<&FuncExpr>, pins: &impl InstPins) -> f32 {
-    when.map_or(1.0, |w| eval_activity(w, pins).duty)
+    when.map_or(1.0, |w| when_duty(w, pins))
+}
+
+/// Whether any port the expression names satisfies `pred` (`funcHasInternalPort` with an
+/// internal-port test).
+fn any_port(expr: &FuncExpr, pred: &dyn Fn(&str) -> bool) -> bool {
+    match expr {
+        FuncExpr::Port(p) => pred(p),
+        FuncExpr::Not(e) => any_port(e, pred),
+        FuncExpr::And(l, r) | FuncExpr::Or(l, r) | FuncExpr::Xor(l, r) => any_port(l, pred) || any_port(r, pred),
+        FuncExpr::One | FuncExpr::Zero => false,
+    }
 }
 
 fn has_port(expr: &FuncExpr, port: &str) -> bool {
@@ -1067,10 +1132,6 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
             Some(s) => s[rf],
             None => self.g.slew[v][rf][crate::liberty::MAX],
         }
-    }
-
-    fn eval_activity_on(&self, expr: &FuncExpr, i: usize) -> Activity {
-        eval_activity(expr, &InstView { p: self, inst: i })
     }
 
     /// `findInternalPower`: per pin with a (link) liberty port, an output's then an input's.
@@ -1131,7 +1192,7 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
             return eval_diff_duty(f, from, when.as_ref(), &InstView { p: self, inst: i });
         }
         match pwr.when.as_deref().and_then(|w| FuncExpr::parse(w).ok()) {
-            Some(when) => self.eval_activity_on(&when, i).duty,
+            Some(when) => when_duty(&when, &InstView { p: self, inst: i }),
             None => 0.5,
         }
     }
@@ -1233,8 +1294,9 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
 
     /// `findLeakagePower`: per related primary power pin (none first, then pg pin order), a
     /// `when` true under the constants gives its leakage; otherwise the `when` groups weighted by
-    /// duty plus the cell leakage over the rest of the duty; an unconditional group only without
-    /// conditional ones. No group at all: the cell leakage.
+    /// duty ([`when_duty`]) plus, over the rest of the duty, the group without a `when`, else the
+    /// cell leakage; a group without a `when` alone without conditional ones. No group at all:
+    /// the cell leakage.
     fn find_leakage_power(&mut self, i: usize, cell: &'a Cell, link: &Cell, pw: &PowerInputs<'_>, r: &mut InstPower) {
         #[derive(Default)]
         struct Sum {
@@ -1271,12 +1333,11 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
                         sums[k].1.cond_true_leakage = leakage;
                         sums[k].1.cond_true_exists = true;
                     } else {
-                        let cond_duty = self.eval_activity_on(&when, i).duty;
+                        let cond_duty = when_duty(&when, &InstView { p: self, inst: i });
                         let sum = &mut sums[k].1;
                         sum.cond_leakage += leakage * cond_duty;
-                        if leakage > 0.0 {
-                            sum.cond_duty_sum += cond_duty;
-                        }
+                        // a state of zero leakage is covered too (OpenSTA `9b2492c`)
+                        sum.cond_duty_sum += cond_duty;
                         sum.cond_exists = true;
                     }
                 }
@@ -1300,8 +1361,13 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
                 leakage = sum.cond_true_leakage;
             } else if sum.cond_exists {
                 leakage = sum.cond_leakage;
-                if cell_leakage_exists {
-                    let duty = (1.0 - f64::from(sum.cond_duty_sum)) as f32;
+                // The states no `when` covers take the group without a `when`, else the cell
+                // leakage (OpenSTA `9b2492c`; before, only the cell leakage, the group without a
+                // `when` ignored), over a duty floored at 0.
+                let duty = (1.0f32 - sum.cond_duty_sum).max(0.0);
+                if sum.uncond_exists {
+                    leakage += sum.uncond_leakage * duty;
+                } else if cell_leakage_exists {
                     leakage += cell_leakage * duty;
                 }
             } else if sum.uncond_exists {
@@ -1340,6 +1406,25 @@ impl InstPins for InstView<'_, '_, '_, '_> {
     }
     fn periods(&self) -> (f32, f32) {
         (self.p.inp.min_period, self.p.inp.time_unit)
+    }
+    fn substitutable_function(&self, port: &str) -> Option<FuncExpr> {
+        let cell = self.p.cell_of_inst(self.inst)?;
+        let q = cell.port(port)?;
+        if q.direction != Direction::Output || q.three_state.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            return None;
+        }
+        let func = FuncExpr::parse(q.function.as_deref()?).ok()?;
+        if has_port(&func, port) || any_port(&func, &|p| self.is_internal(p)) {
+            return None;
+        }
+        // an output the simulation holds keeps its constant
+        if self.pin(port).is_some_and(|v| self.p.inp.constant[v].is_some()) {
+            return None;
+        }
+        Some(func)
+    }
+    fn port_bit_count(&self) -> usize {
+        self.p.cell_of_inst(self.inst).map_or(0, |c| c.ports.len())
     }
 }
 
@@ -1728,6 +1813,86 @@ mod tests {
         assert_eq!((a.density, a.duty), (2e8 * 0.625, 0.5 * 0.625));
         let over = gated_clock_activity(clk, Activity::new(1e7, 1.5, Origin::Propagated), 0.0);
         assert_eq!(over.duty, 0.5, "the enable's duty clamped to 1");
+    }
+
+    /// Cells whose power groups' `when` name their OUTPUT pins (own values, the rules of OpenSTA
+    /// `9b2492c` / `618fc25` / `99ef3ac` / `69f3312`).
+    const WHEN_LIB: &str = r#"library (w) {
+      time_unit : "1ns"; capacitive_load_unit (1, pf); leakage_power_unit : "1nW";
+      cell (inv_ow) {
+        leakage_power () { when : "!A & Y"; value : 2.0; }
+        leakage_power () { when : "A & !Y"; value : 6.0; }
+        leakage_power () { value : 20.0; }
+        pin (A) { direction : input; capacitance : 0.001; }
+        pin (Y) { direction : output; function : "!A"; } }
+      cell (and_part) {
+        leakage_power () { when : "A & B"; value : 8.0; }
+        leakage_power () { value : 4.0; }
+        pin (A) { direction : input; capacitance : 0.001; }
+        pin (B) { direction : input; capacitance : 0.001; }
+        pin (Y) { direction : output; function : "A & B"; } }
+      cell (buf_zero) {
+        cell_leakage_power : 9.0;
+        leakage_power () { when : "!A"; value : 0.0; }
+        leakage_power () { when : "A"; value : 3.0; }
+        pin (A) { direction : input; capacitance : 0.001; }
+        pin (Y) { direction : output; function : "A"; } }
+      cell (chain2) {
+        leakage_power () { when : "A & Y2"; value : 5.0; }
+        leakage_power () { when : "!A & Y2"; value : 3.0; }
+        leakage_power () { value : 0.0; }
+        pin (A) { direction : input; capacitance : 0.001; }
+        pin (Y1) { direction : output; function : "A"; }
+        pin (Y2) { direction : output; function : "!Y1"; } }
+      cell (buf_held) {
+        leakage_power () { when : "Y"; value : 7.0; }
+        leakage_power () { value : 1.5; }
+        pin (A) { direction : input; capacitance : 0.001; }
+        pin (Y) { direction : output; function : "A"; } }
+      cell (inv_int) {
+        pin (A) { direction : input; capacitance : 0.001;
+          internal_power () { when : "A & Y"; rise_power (scalar) { values ("50.0"); } fall_power (scalar) { values ("50.0"); } } }
+        pin (Y) { direction : output; function : "!A"; } }
+    }"#;
+
+    // Rules (`Power::whenBdd` and `findLeakagePower` at the b6cfa691 pin): a `when` naming an
+    // output reads the output's function (iterated: Y2 = !Y1 = !A), not the output pin's activity
+    // as an independent signal; an output the simulation holds keeps its constant; a state of zero
+    // leakage counts as covered; the states no `when` covers take the group without a `when`, else
+    // the cell leakage. Inputs at duty 0.5 (nW): inv_ow 0.5*2 + 0.5*6 = 4; and_part 0.25*8 +
+    // 0.75*4 = 5; buf_zero 0.5*3 = 1.5 (no cell leakage added); chain2 0.5*3 = 1.5; buf_held, Y
+    // held at 0: 1.5. An input group whose `when` is never true (A & !A) has no internal power.
+    #[test]
+    fn a_when_naming_an_output_reads_the_outputs_function() {
+        use crate::netlist::{Net, Netlist, PortDir};
+        let libs = [crate::liberty::Library::read(&crate::liberty_parse::parse(WHEN_LIB).unwrap()).unwrap()];
+        let cells = [("u_inv", "inv_ow"), ("u_and", "and_part"), ("u_buf", "buf_zero"), ("u_chain", "chain2"), ("u_held", "buf_held"), ("u_int", "inv_int")];
+        let pin = |i: usize, p: &str| Conn::Inst(i, p.into());
+        let mut nets: Vec<std::sync::Arc<Net>> = vec![
+            Net { name: "a".into(), pins: vec![Conn::Port(0), pin(0, "A"), pin(1, "A"), pin(2, "A"), pin(3, "A"), pin(4, "A"), pin(5, "A")] }.into(),
+            Net { name: "b".into(), pins: vec![Conn::Port(1), pin(1, "B")] }.into(),
+        ];
+        for (i, out) in [(0, "Y"), (1, "Y"), (2, "Y"), (3, "Y1"), (3, "Y2"), (4, "Y"), (5, "Y")] {
+            nets.push(Net { name: format!("n{i}{out}"), pins: vec![pin(i, out)] }.into());
+        }
+        let nl = Netlist { insts: cells.iter().map(|(n, c)| crate::netlist::inst(*n, *c)).collect(), ports: vec![("a".into(), PortDir::Input), ("b".into(), PortDir::Input)], nets };
+        let g = Graph::build(&libs, &nl).unwrap();
+        let n = g.vertices.len();
+        let at = |name: &str| (0..n).position(|v| g.vname(v) == name).unwrap();
+        let level = g.levels().unwrap();
+        let (f, none) = (vec![false; n], vec![None; n]);
+        let mut constant = vec![None; n];
+        constant[at("u_held/Y")] = Some(false);
+        let inp = ActivityInputs { level: &level, clock_source: &f, is_clock: &f, clock: &none, avg_rf_slew: &vec![0.0; n], clk_period: &vec![None; n], constant: &constant, min_period: 1e-8, time_unit: 1e-9 };
+        let act = ensure_activities(&g, &inp).unwrap();
+        let constants = HashMap::from([("u_held/Y".to_string(), false)]);
+        let pw = PowerInputs { constants: &constants, ideal_clock_slew: &vec![None; n], load_cap: &vec![0.0; n], link_libs: &libs };
+        let powers = inst_powers(&g, &inp, &act, &pw).unwrap();
+        let nw = |i: usize| f64::from(powers[i].unwrap().leakage) * 1e9;
+        for (i, want) in [(0, 4.0), (1, 5.0), (2, 1.5), (3, 1.5), (4, 1.5)] {
+            assert!((nw(i) - want).abs() < 1e-6, "{}: {} nW, want {want}", cells[i].0, nw(i));
+        }
+        assert_eq!(powers[5].unwrap().internal, 0.0, "the when A & Y never holds on an inverter");
     }
 
     // A propagated driver's density is at most one transition per launching period, two on a
