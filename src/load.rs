@@ -946,6 +946,24 @@ impl ConnectedPins<'_> {
 /// database's `out\[1\]$_DFF_P_/CLK`), in pattern order, each pin once. A pattern that matches
 /// nothing names nothing (`get_pins` warns, STA-0363). Without the netlist the names are read as
 /// written, a `*` / `?` pattern refused.
+/// `get_ports <names>` as `-from` / `-to` objects: each port of the netlist a name (or glob)
+/// matches, in port order; without the netlist the names as given (no pattern).
+fn port_objects(what: &str, names: &[String], nl: Option<&Netlist>) -> Result<Vec<String>, String> {
+    let Some(nl) = nl else {
+        if let Some(p) = names.iter().find(|p| is_pattern(p)) {
+            return Err(format!("{what} [get_ports {p}] without the netlist: not modelled"));
+        }
+        return Ok(names.to_vec());
+    };
+    let mut out: Vec<String> = Vec::new();
+    for (port, _) in &nl.ports {
+        if names.iter().any(|n| vyges_loom::sdc::object_matches(n, port)) && !out.contains(port) {
+            out.push(port.clone());
+        }
+    }
+    Ok(out)
+}
+
 fn pin_objects(what: &str, names: &[String], pins: Option<&ConnectedPins<'_>>) -> Result<Vec<String>, String> {
     let Some(pins) = pins else {
         if let Some(p) = names.iter().find(|p| is_pattern(p)) {
@@ -1933,10 +1951,14 @@ pub fn path_delays(s: &vyges_loom::sdc::Sdc, nl: Option<&Netlist>, time_scale: f
             let Some((_, o)) = d.objects.iter().find(|(f, _)| f == flag) else { return Ok((Vec::new(), false)) };
             if o.accessor == "get_pins" {
                 Ok((pin_objects(&format!("{cmd} {flag}"), &o.names, connected.as_ref())?, false))
+            } else if o.accessor == "get_ports" {
+                // A top-level port's pin is named by the port (`write_sdc` writes a port as
+                // `[get_ports {..}]`).
+                Ok((port_objects(&format!("{cmd} {flag}"), &o.names, nl)?, false))
             } else if o.accessor == "get_clocks" && o.names.len() == 1 && s.clocks.iter().any(|c| c.name == o.names[0]) {
                 Ok((Vec::new(), true))
             } else {
-                Err(format!("{cmd} {flag} [{} {}]: not modelled (pins or the clock are)", o.accessor, o.names.join(" ")))
+                Err(format!("{cmd} {flag} [{} {}]: not modelled (pins, ports or the clock are)", o.accessor, o.names.join(" ")))
             }
         };
         let (from_pins, from_clock) = objs("-from")?;
@@ -2342,6 +2364,11 @@ mod tests {
         assert!(search_sdc(&sdc("group_path -name g -to [get_ports y]"), 1e-9, false, false).unwrap_err().contains("without the netlist"));
         let e = search_sdc_on(&sdc("set_max_delay 1 -from [get_pins b/A] -to [get_pins b/X]\ngroup_path -name g -to [get_ports y]"), &nl, 1e-9, false, false).unwrap_err();
         assert!(e.contains("the ids across them"), "{e}");
+        // `-from [get_ports ..]` names the port's pin; one matching nothing makes no path delay
+        let port = search_sdc_on(&sdc("set_max_delay 1 -from [get_ports a] -to [get_pins b/X]"), &nl, 1e-9, false, false).unwrap();
+        assert_eq!(port.path_delays[0].from_pins, vec!["a".to_string()]);
+        let none = search_sdc_on(&sdc("set_max_delay 1 -from [get_ports nope] -to [get_pins b/X]"), &nl, 1e-9, false, false).unwrap();
+        assert!(none.path_delays.is_empty(), "a -from matching nothing makes no path delay");
     }
 
     /// Rule (one `Sta` per run: `Resizer` ranks the slacks `Search` finds on the mode's one
