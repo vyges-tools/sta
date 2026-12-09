@@ -427,6 +427,10 @@ pub struct Library {
     /// Library-level bus types (`type` groups): name -> (bit_from, bit_to).
     pub bus_types: BTreeMap<String, (i32, i32)>,
     pub cells: BTreeMap<String, Cell>,
+    /// The cell names in the order the file defines them (a repeated name keeps its first
+    /// place). The reference allocates each cell as it reads it, so a container of cell pointers
+    /// iterates the cells of one library in about this order.
+    pub cell_order: Vec<String>,
 }
 
 /// A unit's scale. An unknown multiplier only WARNS (then 1 is used), as does an unknown scale
@@ -538,6 +542,9 @@ impl Library {
         lib.bus_types = read_bus_types(g);
         for cg in g.groups_of("cell") {
             let cell = lib.read_cell(cg, false)?;
+            if !lib.cells.contains_key(&cell.name) {
+                lib.cell_order.push(cell.name.clone());
+            }
             lib.cells.insert(cell.name.clone(), cell);
         }
         Ok(lib)
@@ -1350,6 +1357,17 @@ mod tests {
         assert_eq!(c.port("out[3]").unwrap().function.as_deref(), Some("in[3]"));
         assert_eq!(c.port("out[0]").unwrap().function.as_deref(), Some("in[0]"));
         assert_eq!(c.port("q[1]").unwrap().function.as_deref(), Some("in[3]"), "offset 0 of in");
+    }
+
+    // Rule (LibertyReader allocates each cell as its group is read): the library keeps the file's
+    // cell order, which a container of cell pointers follows; a name read twice keeps its first
+    // place.
+    #[test]
+    fn the_library_keeps_the_file_order_of_its_cells() {
+        let lib = r#"library (o) { cell (zz) { area : 1; } cell (aa) { area : 2; } cell (mm) { area : 3; } cell (zz) { area : 4; } }"#;
+        let l = Library::read(&parse(lib).unwrap()).unwrap();
+        assert_eq!(l.cell_order, ["zz", "aa", "mm"]);
+        assert_eq!(l.cells.len(), 3);
     }
 
     // Rule (makeCombinationalArcs): a combinational timing group without timing_sense takes the
