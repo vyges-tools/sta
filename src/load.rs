@@ -659,9 +659,7 @@ fn mode_search(s: &mut vyges_loom::sdc::Sdc, nl: &Netlist, time_scale: f32, prop
         return Err("set_false_path / set_multicycle_path with set_max_delay / set_min_delay: not modelled (the ids across them are the order they were made in)".into());
     }
     let groups = group_paths_made(&group_cmds, s, nl, &pins)?;
-    if !groups.is_empty() && !sdc.path_delays.is_empty() {
-        return Err("group_path with set_max_delay / set_min_delay: not modelled (the ids across them are the order they were made in)".into());
-    }
+    // Group paths beside path delays: their relative ids decide nothing ([`search_sdc_on`]).
     sdc.path_delays.extend(in_creation_order(falses, groups)?);
     Ok((sdc, derates))
 }
@@ -1907,9 +1905,10 @@ fn search_sdc_with(
     let mut pds = path_delays(s, nl, time_scale)?;
     if s.other_exceptions.iter().any(|x| x.cmd == "group_path") {
         let nl = nl.ok_or("group_path without the netlist: not modelled")?;
-        if !pds.is_empty() {
-            return Err("group_path with set_max_delay / set_min_delay: not modelled (the ids across them are the order they were made in)".into());
-        }
+        // The file keeps no creation order across the two kinds (`write_sdc` sorts exceptions by
+        // type priority), and none is needed: a path delay and a group path are never matched
+        // against each other (`exceptionTo` filters by kind, the priorities differ, a group path
+        // is never tighter) and `groupPathsTo` lists group paths alone.
         pds.extend(group_paths(&s.other_exceptions, s, nl)?);
     }
     Ok(crate::sdc::Sdc {
@@ -2208,11 +2207,13 @@ mod tests {
             ("group_path -name g -to [get_ports y]\ngroup_path -name g -from [get_ports a]", "twice"),
             ("group_path -name g -to [get_ports nope]", "matches nothing"),
             ("set_path_margin 0.1 -to [get_ports y]", "set_path_margin"),
-            ("set_max_delay 1 -from [get_pins b/A] -to [get_pins b/X]\ngroup_path -name g -to [get_ports y]", "the ids across them"),
         ] {
             let e = read(lines).unwrap_err();
             assert!(e.contains(why), "{lines}: {e}");
         }
+        // beside a path delay: both read, the path delay first (their relative ids decide nothing)
+        let both = read("set_max_delay 1 -from [get_pins b/A] -to [get_pins b/X]\ngroup_path -name g -to [get_ports y]").unwrap();
+        assert_eq!(both.iter().map(|p| p.group.is_some()).collect::<Vec<_>>(), [false, true]);
     }
 
     /// The search's reader for rsz: a hold-only repair carries the per-clock uncertainties (the
@@ -2353,7 +2354,9 @@ mod tests {
 
     /// Rule (`Sdc::makeGroupPath` on the repair's timer, as [`constraints`] reads it): the
     /// search's constraints carry each named group too — read against the netlist, so the
-    /// netlist-less reader refuses it — and refuse it beside a path delay (creation-order ids).
+    /// netlist-less reader refuses it. Beside a path delay it is read too: the two kinds are never
+    /// matched against each other, so their relative ids (which `write_sdc` does not keep) decide
+    /// nothing. `-from [get_ports ..]` names the port's pin.
     #[test]
     fn the_search_constraints_carry_a_group_path() {
         let nl = netlist(&vyges_loom::netlist::parse_compact("module t (a, y); input a; output y; BUF b (.A(a), .X(y)); endmodule\n").unwrap(), &[lib()]).unwrap();
@@ -2362,11 +2365,10 @@ mod tests {
         assert_eq!(g.path_delays.len(), 1);
         assert_eq!((g.path_delays[0].group.as_deref(), &g.path_delays[0].to_pins), (Some("reg2out"), &vec!["y".to_string()]));
         assert!(search_sdc(&sdc("group_path -name g -to [get_ports y]"), 1e-9, false, false).unwrap_err().contains("without the netlist"));
-        let e = search_sdc_on(&sdc("set_max_delay 1 -from [get_pins b/A] -to [get_pins b/X]\ngroup_path -name g -to [get_ports y]"), &nl, 1e-9, false, false).unwrap_err();
-        assert!(e.contains("the ids across them"), "{e}");
-        // `-from [get_ports ..]` names the port's pin; one matching nothing makes no path delay
-        let port = search_sdc_on(&sdc("set_max_delay 1 -from [get_ports a] -to [get_pins b/X]"), &nl, 1e-9, false, false).unwrap();
-        assert_eq!(port.path_delays[0].from_pins, vec!["a".to_string()]);
+        let both = search_sdc_on(&sdc("set_max_delay 1 -from [get_ports a] -to [get_pins b/X]\ngroup_path -name g -to [get_ports y]"), &nl, 1e-9, false, false).unwrap();
+        assert_eq!(both.path_delays.len(), 2);
+        assert_eq!((&both.path_delays[0].from_pins, both.path_delays[0].group.is_none()), (&vec!["a".to_string()], true));
+        assert_eq!(both.path_delays[1].group.as_deref(), Some("g"));
         let none = search_sdc_on(&sdc("set_max_delay 1 -from [get_ports nope] -to [get_pins b/X]"), &nl, 1e-9, false, false).unwrap();
         assert!(none.path_delays.is_empty(), "a -from matching nothing makes no path delay");
     }
