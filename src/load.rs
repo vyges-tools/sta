@@ -521,6 +521,14 @@ fn logic_values(cmds: &[vyges_loom::sdc::LogicValueCmd], nl: &Netlist) -> Result
 /// Whether leaving `cmd` unapplied can move a slack here: everything but the directives no timer
 /// consults (loom's `BENIGN_FOR_TIMING`: area and power limits, voltage areas, …) and the
 /// design-rule limits, which this timer reads and does not check.
+/// `set_drive 0`, with no `set_input_transition` or `set_driving_cell` in the constraints: the
+/// reference seeds the port at `load × 0` — no delay, a zero slew — and its drive resistance reads
+/// 0, which is what an undriven port has here, so it moves no slack. Any other value, or a zero
+/// beside an input transition (which a drive resistance overrides) or a driving cell, still does.
+fn zero_drive_is_ideal(k: &vyges_loom::sdc::KeptCmd, s: &vyges_loom::sdc::Sdc) -> bool {
+    k.cmd == "set_drive" && k.number(0) == Some(0.0) && s.driving_cells.is_empty() && !s.env.iter().any(|e| e.cmd == "set_input_transition")
+}
+
 fn moves_a_slack(cmd: &str) -> bool {
     const DESIGN_RULES: [&str; 4] = ["set_max_capacitance", "set_max_transition", "set_max_fanout", "set_min_capacitance"];
     !vyges_loom::sdc::BENIGN_FOR_TIMING.contains(&cmd) && !DESIGN_RULES.contains(&cmd)
@@ -580,7 +588,7 @@ pub(crate) fn constraints_mode(s: &vyges_loom::sdc::Sdc, nl: &Netlist, libs: &[L
     // can move a slack, else a note with its count
     let mut kept: Vec<(&str, usize)> = Vec::new();
     for k in &s.kept {
-        if moves_a_slack(&k.cmd) {
+        if moves_a_slack(&k.cmd) && !zero_drive_is_ideal(k, s) {
             return Err(format!("{} (kept as written): not modelled by this timer", k.cmd));
         }
         match kept.iter_mut().find(|(c, _)| *c == k.cmd) {
@@ -2120,6 +2128,10 @@ mod tests {
             assert!(notes.iter().any(|n| n == want), "{want}: {notes:?}");
         }
         assert_eq!(read("set_drive 1 [get_ports a]").unwrap_err(), "set_drive (kept as written): not modelled by this timer");
+        // Rule (`seedNoDrvrCellSlew`): a zero drive resistance seeds no delay and a zero slew, as
+        // an undriven port; beside an input transition it would override that slew.
+        assert!(read("set_drive -rise -max 0.0000 [get_ports a]\nset_drive -fall -max 0.0000 [get_ports a]").is_ok());
+        assert_eq!(read("set_input_transition 0.1 [get_ports a]\nset_drive 0 [get_ports a]").unwrap_err(), "set_drive (kept as written): not modelled by this timer");
         assert_eq!(read("set_max_area 0\nset_operating_conditions typ").unwrap_err(), "set_operating_conditions (kept as written): not modelled by this timer");
     }
 
