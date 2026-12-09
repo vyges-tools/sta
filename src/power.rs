@@ -306,11 +306,27 @@ pub fn constant_activity(value: Option<bool>) -> Option<Activity> {
     value.map(|one| Activity::new(0.0, if one { 1.0 } else { 0.0 }, Origin::Constant))
 }
 
-/// A clock gate's gated clock: the clock's density times the enable's duty — the enable is
-/// latched, so only clock edges make gated clock edges (upstream OpenSTA cc9027d; before, the
-/// enable's density weighted by the clock's duty was added) — at the product of the duties.
-pub fn gated_clock_activity(clk: Activity, enable: Activity) -> Activity {
-    Activity::new(clk.density * enable.duty, clk.duty * enable.duty, Origin::Propagated)
+/// A clock gate's gated clock: the clock's density times the probability the gate is on — the
+/// enable is latched, so only clock edges make gated clock edges (upstream OpenSTA cc9027d) — at
+/// the product of the clock's duty and that probability. The gate is on when the enable OR a test
+/// enable is 1, taken as independent: `1 - (1 - p_enable)(1 - p_test)`, the enable's duty clamped
+/// to [0, 1] (OpenSTA `58b6e7a` / `3c86125`, in the b6cfa691 pin), in float; `p_test` from
+/// [`clock_gate_test_duty`].
+pub fn gated_clock_activity(clk: Activity, enable: Activity, p_test: f32) -> Activity {
+    let p_enable = 1.0f32 - (1.0f32 - enable.duty.clamp(0.0, 1.0)) * (1.0f32 - p_test);
+    Activity::new(clk.density * p_enable, clk.duty * p_enable, Origin::Propagated)
+}
+
+/// `Power::clockGateTestDuty`: the probability that any of a clock gate's test enables is 1, the
+/// enables independent — `1 - Π(1 - duty)` over the test pins (duties clamped to [0, 1]) in pin
+/// order, `duties[k]` `None` for a test pin that does not count (no driver on its net and no
+/// simulation value: left floating, as `Sim::clockGateOutValue` ignores it). 0 with none.
+pub fn clock_gate_test_duty(duties: &[Option<f32>]) -> f32 {
+    let mut p_off = 1.0f32;
+    for d in duties.iter().flatten() {
+        p_off *= 1.0f32 - d.clamp(0.0, 1.0);
+    }
+    1.0f32 - p_off
 }
 
 /// `maxPropagatedDensity`: a propagated activity on a driver pin is at most one transition per
@@ -687,7 +703,7 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
                     if cell.ports.iter().any(|p| p.name == port && p.is_clock_gate_out) {
                         let [enable, clk, gclk] = self.clock_gate_pins(i);
                         if let (Some(enable), Some(clk), Some(gclk)) = (enable, clk, gclk) {
-                            let a = gated_clock_activity(self.find_activity(clk), self.find_activity(enable));
+                            let a = gated_clock_activity(self.find_activity(clk), self.find_activity(enable), self.clock_gate_test_duty(i));
                             changed = self.set_activity_check(gclk, a);
                         }
                     }
@@ -710,6 +726,27 @@ impl<'x, 'g, 'a> Prop<'x, 'g, 'a> {
                 }
             }
         }
+    }
+
+    /// `Power::clockGateTestDuty` for instance `i`: its `clock_gate_test_pin` pins in pin order,
+    /// each counted when its net has a driver (a wire into its load vertex) or the simulation
+    /// holds it ([`clock_gate_test_duty`]).
+    fn clock_gate_test_duty(&self, i: usize) -> f32 {
+        let Some(cell) = self.cell_of_inst(i) else { return 0.0 };
+        let mut duties = Vec::new();
+        for &v in &self.inst_pins[i] {
+            // a pin once: a bidirect pin's driver vertex is the same pin
+            if self.pin_key[v] != v {
+                continue;
+            }
+            let Some(port) = self.g.vertices[v].port() else { continue };
+            if !cell.ports.iter().any(|p| p.name == port && p.is_clock_gate_test) {
+                continue;
+            }
+            let driven = self.g.in_edges[v].iter().any(|&e| matches!(self.g.edges[e].kind, EdgeKind::Wire));
+            duties.push((driven || self.inp.constant[v].is_some()).then(|| self.find_activity(v).duty));
+        }
+        clock_gate_test_duty(&duties)
     }
 
     /// `clockGatePins`: the instance's enable, clock and gated clock pins (the last of each).
@@ -1648,8 +1685,25 @@ mod tests {
     // A gated clock changes only on clock edges: the enable's own changes add nothing.
     #[test]
     fn a_gated_clock_changes_only_on_clock_edges() {
-        let a = gated_clock_activity(Activity::new(2e8, 0.5, Origin::Clock), Activity::new(1e7, 0.25, Origin::Propagated));
+        let a = gated_clock_activity(Activity::new(2e8, 0.5, Origin::Clock), Activity::new(1e7, 0.25, Origin::Propagated), 0.0);
         assert_eq!((a.density, a.duty, a.origin), (2e8 * 0.25, 0.125, Origin::Propagated));
+    }
+
+    // Rule (`Power::clockGateTestDuty` and the gated clock at the b6cfa691 pin, OpenSTA `58b6e7a`,
+    // `3c86125`): the gate is on when its enable or any counted test enable is 1, independent:
+    // enable 0.25 and one test enable at 0.5 give 1 - 0.75 * 0.5 = 0.625; a test enable that does
+    // not count (floating) adds nothing; an enable duty past 1 is clamped.
+    #[test]
+    fn a_test_enable_keeps_the_gated_clock_running() {
+        let clk = Activity::new(2e8, 0.5, Origin::Clock);
+        let en = Activity::new(1e7, 0.25, Origin::Propagated);
+        assert_eq!(clock_gate_test_duty(&[Some(0.5), None]), 0.5);
+        assert_eq!(clock_gate_test_duty(&[Some(0.5), Some(0.5)]), 0.75);
+        assert_eq!(clock_gate_test_duty(&[None]), 0.0);
+        let a = gated_clock_activity(clk, en, clock_gate_test_duty(&[Some(0.5)]));
+        assert_eq!((a.density, a.duty), (2e8 * 0.625, 0.5 * 0.625));
+        let over = gated_clock_activity(clk, Activity::new(1e7, 1.5, Origin::Propagated), 0.0);
+        assert_eq!(over.duty, 0.5, "the enable's duty clamped to 1");
     }
 
     // A propagated driver's density is at most one transition per launching period, two on a

@@ -123,6 +123,10 @@ pub struct Port {
     /// `clock_gate_enable_pin` / `clock_gate_out_pin` (`isClockGateEnable`, `isClockGateOut`).
     pub is_clock_gate_enable: bool,
     pub is_clock_gate_out: bool,
+    /// `clock_gate_test_pin` (`isClockGateTest`, OpenSTA `58b6e7a`): a test enable of a clock
+    /// gate, which keeps the gated clock running while it is 1 (`Sim::clockGateOutValue`, the
+    /// gated clock's activity).
+    pub is_clock_gate_test: bool,
     /// `isolation_cell_data_pin` / `isolation_cell_enable_pin` (`isolationCellData`,
     /// `isolationCellEnable`): `true`/`false` compared case-insensitively, false when unset.
     pub is_isolation_cell_data: bool,
@@ -847,6 +851,7 @@ impl Library {
         let is_clock_gate_clock = pg.attr_text("clock_gate_clock_pin").is_some_and(|c| c.eq_ignore_ascii_case("true"));
         let flag = |name: &str| pg.attr_text(name).is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let is_clock_gate_enable = flag("clock_gate_enable_pin");
+        let is_clock_gate_test = flag("clock_gate_test_pin");
         let is_clock_gate_out = flag("clock_gate_out_pin");
         let is_isolation_cell_data = flag("isolation_cell_data_pin");
         let is_isolation_cell_enable = flag("isolation_cell_enable_pin");
@@ -866,6 +871,7 @@ impl Library {
             three_state,
             is_clock_gate_clock,
             is_clock_gate_enable,
+            is_clock_gate_test,
             is_clock_gate_out,
             is_isolation_cell_data,
             is_isolation_cell_enable,
@@ -1400,7 +1406,8 @@ mod tests {
     // Rule: a `test_cell` group is read as a cell of its own, `<cell>/test_cell`, and only ITS
     // ports take `signal_type` (the exact `test_scan_*` words; any other word sets nothing); the
     // cell's own ports never do. Only the first `test_cell` group counts. A clock gate is any
-    // non-empty `clock_gating_integrated_cell`; sequential = an ff/latch (or bank) group.
+    // non-empty `clock_gating_integrated_cell`; sequential = an ff/latch (or bank) group. Its
+    // pins' clock gate roles are read flag by flag, the test enable among them.
     #[test]
     fn a_test_cell_carries_the_scan_signal_types() {
         let lib = r#"library (s) { time_unit : "1ns"; capacitive_load_unit (1, pf);
@@ -1421,7 +1428,10 @@ mod tests {
               pin (X) { direction : input; signal_type : test_scan_sideways; } }
             test_cell () { pin (CLK) { direction : input; signal_type : test_scan_clock; } } }
           cell (icg) { clock_gating_integrated_cell : "latch_posedge_precontrol";
-            pin (CLK) { direction : input; } }
+            pin (CLK) { direction : input; clock_gate_clock_pin : true; }
+            pin (GATE) { direction : input; clock_gate_enable_pin : true; }
+            pin (SCE) { direction : input; clock_gate_test_pin : true; }
+            pin (GCLK) { direction : output; clock_gate_out_pin : true; } }
           cell (bank) { ff_bank (IQ, IQN, 2) { clocked_on : "CLK"; next_state : "D"; }
             pin (CLK) { direction : input; } }
           cell (buf) { pin (A) { direction : input; } pin (X) { direction : output; function : "A"; } } }"#;
@@ -1437,6 +1447,12 @@ mod tests {
             [ScanSignalType::None, ScanSignalType::None, ScanSignalType::Input, ScanSignalType::Enable, ScanSignalType::Output, ScanSignalType::None]
         );
         assert!(l.cells["icg"].is_clock_gate && !l.cells["icg"].is_sequential());
+        // `clock_gate_test_pin` (read since OpenSTA `58b6e7a`): the test enable, apart from the enable
+        let flags = |n: &str| {
+            let p = l.cells["icg"].port(n).unwrap();
+            [p.is_clock_gate_clock, p.is_clock_gate_enable, p.is_clock_gate_test, p.is_clock_gate_out]
+        };
+        assert_eq!([flags("CLK"), flags("GATE"), flags("SCE"), flags("GCLK")], [[true, false, false, false], [false, true, false, false], [false, false, true, false], [false, false, false, true]]);
         assert!(l.cells["buf"].test_cell.is_none() && !l.cells["buf"].is_clock_gate && !l.cells["buf"].is_sequential());
         assert!(l.cells["bank"].is_sequential());
     }

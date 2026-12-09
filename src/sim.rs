@@ -14,7 +14,8 @@
 //! - [`Sim::eval_instance`] — each output in the cell's port order: a tristate's enable (the
 //!   inverse of `three_state`) first and its function only when the enable is 1; otherwise its
 //!   function with the known pin values substituted (sequential outputs are NOT looked through);
-//!   with no function, a clock-gate output is 0 when its clock or enable pin is.
+//!   with no function, a clock-gate output is 0 when its clock is, or an enable is and every
+//!   driven or valued test enable is.
 //!
 //! A pin's value only goes from unknown to a constant here unless two seeds disagree, so the fixed
 //! point does not depend on the queue's order.
@@ -235,10 +236,36 @@ impl<'a> Sim<'a> {
         Ok(())
     }
 
-    /// `Sim::clockGateOutValue`: 0 when the gate's clock or enable pin is 0.
+    /// `Sim::clockGateOutValue` (OpenSTA `58b6e7a` ff., in the b6cfa691 pin): 0 when the gate's
+    /// clock pin is 0, or when an enable pin is 0 and every test enable (`clock_gate_test_pin`)
+    /// that counts is 0 too. A test enable counts only when its net has a driver or it holds a
+    /// value; one left floating does not keep the clock running. (Before it: any enable 0.)
     fn clock_gate_out_value(&self, i: usize) -> Option<Logic> {
-        let gated_off = self.cells[i].ports.iter().enumerate().any(|(k, q)| (q.is_clock_gate_clock || q.is_clock_gate_enable) && self.values.get(&Pin::Inst(i, k)) == Some(&Logic::Zero));
-        gated_off.then_some(Logic::Zero)
+        let mut enable_zero = false;
+        let mut test_zero = true;
+        for (k, q) in self.cells[i].ports.iter().enumerate() {
+            if !(q.is_clock_gate_clock || q.is_clock_gate_enable || q.is_clock_gate_test) {
+                continue;
+            }
+            let p = Pin::Inst(i, k);
+            let value = self.values.get(&p).copied();
+            let zero = value == Some(Logic::Zero);
+            if q.is_clock_gate_clock && zero {
+                return Some(Logic::Zero);
+            }
+            if q.is_clock_gate_enable && zero {
+                enable_zero = true;
+            }
+            if q.is_clock_gate_test && (self.has_driver(p) || value.is_some()) {
+                test_zero &= zero;
+            }
+        }
+        (enable_zero && test_zero).then_some(Logic::Zero)
+    }
+
+    /// `Network::drivers(pin)` is not empty: another pin of its net drives it.
+    fn has_driver(&self, p: Pin) -> bool {
+        self.net_of.get(&p).is_some_and(|&n| self.pins_of[n].iter().any(|&q| q != p && self.is_driver(q)))
     }
 }
 
@@ -416,6 +443,50 @@ mod tests {
         assert_eq!(c.get("n/Y"), Some(&true));
         assert_eq!(c.get("b/Y"), None, "b's inputs are unknown");
         assert_eq!(c.get("x"), None);
+    }
+
+    /// Rule (`Sim::clockGateOutValue` at the b6cfa691 pin, OpenSTA `58b6e7a` / `7385c51`): with
+    /// its enable tied to 0 a clock gate's output is 0 only if every test enable that counts is 0;
+    /// a test enable counts when its net has a driver or it holds a value. Driven by a free input
+    /// port the gated clock is not constant (scan can still run the clock); tied to 0 it is 0;
+    /// left floating it does not count, so it is 0. The clock pin at 0 makes it 0 whatever the
+    /// enables. (Before: any enable 0 gave 0.)
+    #[test]
+    fn a_clock_gate_with_its_enable_off_runs_while_a_driven_test_enable_may_be_on() {
+        let mut l = Library::default();
+        let flag = |name: &str, f: fn(&mut crate::liberty::Port)| {
+            let mut p = port(name, if name == "GCLK" { Direction::Output } else { Direction::Input }, None);
+            f(&mut p);
+            p
+        };
+        let ports = vec![flag("CLK", |p| p.is_clock_gate_clock = true), flag("GATE", |p| p.is_clock_gate_enable = true), flag("SCE", |p| p.is_clock_gate_test = true), flag("GCLK", |p| p.is_clock_gate_out = true)];
+        l.cells.insert("ICG".into(), Cell { name: "ICG".into(), ports, is_clock_gate: true, ..Default::default() });
+        let libs = vec![l];
+        let gclk = |sce: &str, clk_zero: bool| {
+            let mut nets = vec![net(ZERO_NET, vec![ip(0, "GATE")]), net("gclk", vec![ip(0, "GCLK")])];
+            let mut ports = vec![];
+            if clk_zero {
+                nets[0] = net(ZERO_NET, vec![ip(0, "GATE"), ip(0, "CLK")]);
+            } else {
+                ports.push(("clk".to_string(), PortDir::Input));
+                nets.push(net("clk", vec![Conn::Port(0), ip(0, "CLK")]));
+            }
+            match sce {
+                "port" => {
+                    ports.push(("se".to_string(), PortDir::Input));
+                    nets.push(net("se", vec![Conn::Port(ports.len() - 1), ip(0, "SCE")]));
+                }
+                "zero" => Arc::make_mut(&mut nets[0]).pins.push(ip(0, "SCE")),
+                _ => {}
+            }
+            let nl = Netlist { insts: vec![inst("g", "ICG")], ports, nets };
+            let (c, _) = constants(&libs, &nl, &constant_nets(&nl, &[]), &HashMap::new(), &HashMap::new()).unwrap();
+            c.get("g/GCLK").copied()
+        };
+        assert_eq!(gclk("port", false), None, "a driven test enable may be 1: the clock runs");
+        assert_eq!(gclk("zero", false), Some(false), "the test enable tied off");
+        assert_eq!(gclk("floating", false), Some(false), "an undriven test enable does not count");
+        assert_eq!(gclk("port", true), Some(false), "the clock at 0");
     }
 
     /// A tie cell's output (a function that is the constant 1) seeds its loads (`setConstFuncPins`);
