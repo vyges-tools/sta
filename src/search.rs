@@ -1568,10 +1568,6 @@ impl<'g, 'a> Search<'g, 'a> {
             if (pd.from_clock || pd.to_clock) && self.sdc.clocks.len() > 1 {
                 return Err(format!("{cmd} -from / -to a clock with several clocks: not modelled"));
             }
-            // A max delay measured from the clock edge is witnessed only with no clock.
-            if pd.min_max == MAX && !pd.ignore_clk_latency && !self.sdc.clocks.is_empty() {
-                return Err("set_max_delay without -ignore_clock_latency on a clocked design: not modelled".into());
-            }
             if (pd.from_pins.is_empty() && !pd.from_clock) || (pd.to_pins.is_empty() && !pd.to_clock) || (pd.from_clock && !pd.from_pins.is_empty()) || (pd.to_clock && !pd.to_pins.is_empty()) {
                 return Err(format!("{cmd} without -from / -to, or -from / -to both pins and the clock: not modelled"));
             }
@@ -4219,7 +4215,40 @@ mod tests {
         assert!(modelled(crate::sdc::PathDelay { from_pins: vec!["f1/Q".into()], ..max_delay_f1_f2(1e-9) }).is_err());
         assert!(modelled(crate::sdc::PathDelay { to_pins: vec!["out".into()], ..max_delay_f1_f2(1e-9) }).is_err());
         assert!(modelled(crate::sdc::PathDelay { to_pins: Vec::new(), to_clock: true, ..max_delay_f1_f2(1e-9) }).is_err());
-        assert!(modelled(crate::sdc::PathDelay { ignore_clk_latency: false, ..max_delay_f1_f2(1e-9) }).is_err());
+        assert!(modelled(crate::sdc::PathDelay { ignore_clk_latency: false, ..max_delay_f1_f2(1e-9) }).is_ok());
+    }
+
+    /// Rules (`PathEndPathDelay::requiredTime` without `-ignore_clock_latency`, setup role):
+    /// `set_max_delay -from in -to f1/D` on a clocked design overrides f1's setup check with
+    /// required = (target clock latency + uncertainty + CRPR) + the delay − (−the source edge's
+    /// time: the input delay's clock edge, which the arrival includes) − the setup margin. The
+    /// target edge's own time is not in it: the delay is measured from the source edge.
+    #[test]
+    fn a_max_delay_from_an_input_measures_from_the_source_edge() {
+        let d = 0.45e-9f32;
+        let pd = crate::sdc::PathDelay { from_pins: vec!["in".into()], from_clock: false, to_pins: vec!["f1/D".into()], to_clock: false, min_max: MAX, ignore_clk_latency: false, break_path: true, delay: d, false_path: false, multicycle: None, thrus: Vec::new(), group: None };
+        let (libs, netlist, mut sdc) = design();
+        sdc.path_delays.push(pd);
+        let mut g = Graph::build(&libs, &netlist).unwrap();
+        g.find_delays(&HashMap::new(), None).unwrap();
+        let mut s = Search::in_graph_order(&g, &sdc);
+        assert!(s.constraints_modelled().is_ok());
+        s.find_arrivals().unwrap();
+        s.find_requireds().unwrap();
+        let v = |n: &str| (0..g.vertices.len()).position(|x| g.vname(x) == n).unwrap();
+        let (dv, ckv) = (v("f1/D"), v("f1/CLK"));
+        let e = *s.graph.in_edges[dv].iter().find(|&&e| s.role(e) == Some(Role::Setup)).unwrap();
+        for rf in [RISE, FALL] {
+            let p = *s.paths[dv].iter().find(|p| p.tag.rf == rf && p.tag.mm == MAX && p.tag.states == States(1)).unwrap();
+            let k = s.arcs_from(e, RISE).iter().position(|a| a.to_rf == rf).unwrap();
+            let tgt = s.paths[ckv].iter().find(|t| t.tag.mm == MIN && t.tag.rf == RISE && t.tag.is_clock).unwrap();
+            let latency = s.tgt_clk_delay(tgt);
+            let crpr = s.check_crpr(&p, ckv, tgt);
+            let expect = (((latency + 0.0) + crpr) + d) - -s.edge_time(p.tag.clk_edge.unwrap()) - s.graph.delay[e][k][MAX];
+            assert_eq!(p.required, expect);
+            // not the check's own required
+            assert_ne!(p.required, s.setup_check_required(&p, "f1/D", p.tag.clk_edge.unwrap(), e, k, ckv, tgt));
+        }
     }
 
     /// in -> b1 -> b2 -> out, no clock, `set_max_delay -from b1/X -to b2/A <d>`.
