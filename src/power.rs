@@ -1242,7 +1242,7 @@ fn has_port(expr: &FuncExpr, port: &str) -> bool {
 }
 
 /// `InternalPowerModel::power`: the table at the axes it names (input transition, output load).
-fn internal_energy(model: Option<&crate::table::Table>, slew: f32, load_cap: f32) -> f32 {
+pub fn internal_energy(model: Option<&crate::table::Table>, slew: f32, load_cap: f32) -> f32 {
     let Some(t) = model else { return 0.0 };
     let pick = |a: usize| match t.axes.get(a).map(|x| x.var) {
         Some(crate::table::AxisVar::InputTransitionTime) => slew,
