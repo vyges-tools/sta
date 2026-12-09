@@ -738,14 +738,14 @@ impl<'a> Graph<'a> {
     }
 
     /// `dbStaCbk::inDbInstSwapMasterBefore`: equivalent arcs → `replaceEquivCellBefore` (the arc
-    /// sets correspond index for index, so every edge stands), else `replaceCellBefore` (the arcs
-    /// out of the instance's inputs deleted, newest first). Either way the instance's vertices take
+    /// sets correspond index for index, so every edge stands), else `replaceCellBefore` (the gate
+    /// edges out of each of the instance's pins deleted, newest first: an input's load vertex and,
+    /// since OpenSTA `77cc7e1`, an output's driver vertex — an arc between two outputs goes too, so
+    /// `replaceCellAfter` makes it once, from the new cell). Either way the instance's vertices take
     /// the new cell and keep their ids: `dbInst::swapMaster` matches the two masters' terminals by
     /// NAME (both sorted by name) and remaps each pin onto the new master's terminal, so the pins,
     /// and the vertices the graph made for them, stand; the terminals' order in either master is
-    /// not compared. A swap that changes the instance's set of (pin, side), or a cell with an arc
-    /// between two outputs (which the reference keeps across a swap and makes again after it), is
-    /// not made here.
+    /// not compared. A swap that changes the instance's set of (pin, side) is not made here.
     fn replace_cell_before(&mut self, inst: &str, from: &str, to: &str, ev: &str, b: &mut Batch<'_>) -> Result<(), NotInPlace> {
         let refuse = || NotInPlace::Event(ev.to_string());
         let (Some(fl), Some(tl)) = (self.libs.iter().position(|l| l.cells.contains_key(from)), self.libs.iter().position(|l| l.cells.contains_key(to))) else {
@@ -768,12 +768,8 @@ impl<'a> Graph<'a> {
             ed.swapped = true;
         }
         if !b.swap_equiv {
-            let out_to_out = |c: &crate::liberty::Cell| c.arc_sets.iter().any(|s| c.port(&s.from).is_some_and(|p| matches!(p.direction, Direction::Output | Direction::Tristate)));
-            if out_to_out(fc) || out_to_out(tc) {
-                return Err(refuse());
-            }
-            let inputs: Vec<usize> = vs.iter().copied().filter(|&v| !self.vertices[v].is_driver).collect();
-            for v in inputs {
+            // every pin of the instance, in its order: an input's load vertex, an output's driver
+            for &v in &vs {
                 let gates: Vec<usize> = self.out_edges[v].iter().rev().copied().filter(|&e| matches!(self.edges[e].kind, EdgeKind::Gate { .. })).collect();
                 for e in gates {
                     self.delete_edge(e);
@@ -1143,6 +1139,49 @@ mod tests {
         let narrow: HashMap<String, Vec<String>> = [("and2".to_string(), terms(&["A", "B", "Y"])), ("and2x2".to_string(), terms(&["A", "Y"])), ("buf".to_string(), terms(&["A", "Y"]))].into();
         let mut h = Graph::build_shared(&libs, Arc::new(chain(false)), Some(&narrow)).unwrap();
         assert!(matches!(h.apply_edits(&ev, Arc::new(swapped), Some(&narrow)), Err(NotInPlace::Event(_))));
+    }
+
+    /// Rule (`Sta::replaceCellBefore` at the b6cfa691 pin, OpenSTA `77cc7e1`): a swap to a cell
+    /// whose arcs do not correspond deletes the gate edges out of the instance's OUTPUT pins as well
+    /// as its inputs, so an arc from one output to another (Q -> QN) is deleted with the rest and
+    /// made once from the new cell. Before it the output's edges were kept and made again: the swap
+    /// was refused here. Now it is made in place, the graph equals a fresh build, one Q -> QN edge.
+    #[test]
+    fn a_swap_deletes_and_remakes_an_arc_between_two_outputs() {
+        let arc = |from: &str, d: &str| format!(r#"timing () {{ related_pin : "{from}"; timing_sense : positive_unate;
+            cell_rise (scalar) {{ values ("{d}"); }} rise_transition (scalar) {{ values ("0.1"); }}
+            cell_fall (scalar) {{ values ("{d}"); }} fall_transition (scalar) {{ values ("0.1"); }} }}"#);
+        let src = format!(
+            r#"library (t) {{ time_unit : "1ns"; capacitive_load_unit (1, pf);
+              cell (dq) {{ pin (A) {{ direction : input; capacitance : 0.001; }}
+                pin (Q) {{ direction : output; function : "A"; {} }}
+                pin (QN) {{ direction : output; function : "!Q"; {} }} }}
+              cell (dq2) {{ pin (A) {{ direction : input; capacitance : 0.001; }}
+                pin (Q) {{ direction : output; function : "A"; {} }}
+                pin (QN) {{ direction : output; function : "!Q"; {} {} }} }} }}"#,
+            arc("A", "0.1"), arc("Q", "0.1"), arc("A", "0.2"), arc("Q", "0.2"), arc("A", "0.3"));
+        let libs = [Library::read(&crate::liberty_parse::parse(&src).unwrap()).unwrap()];
+        let design = |cell: &str| {
+            let pin = |p: &str| Conn::Inst(0, p.into());
+            Netlist {
+                insts: vec![crate::netlist::inst("u1", cell)],
+                ports: vec![("a".into(), PortDir::Input), ("q".into(), PortDir::Output), ("qn".into(), PortDir::Output)],
+                nets: vec![
+                    Net { name: "a".into(), pins: vec![pin("A"), Conn::Port(0)] }.into(),
+                    Net { name: "q".into(), pins: vec![pin("Q"), Conn::Port(1)] }.into(),
+                    Net { name: "qn".into(), pins: vec![pin("QN"), Conn::Port(2)] }.into(),
+                ],
+            }
+        };
+        let ev = ["swap_before|u1|dq|dq2|A=a=;Q=q=u1/Q;QN=qn=u1/QN", "swap_after|u1|A=a=;Q=q=u1/Q;QN=qn=u1/QN"].map(String::from);
+        let mut g = Graph::build_shared(&libs, Arc::new(design("dq")), None).unwrap();
+        g.apply_edits(&ev, Arc::new(design("dq2")), None).expect("the swap is made in place");
+        let swapped = design("dq2");
+        let fresh = Graph::build(&libs, &swapped).unwrap();
+        assert_eq!(g.differs_from_build(&fresh), None);
+        let (q, qn) = (g.index()["u1/Q"], g.index()["u1/QN"]);
+        let q_to_qn = g.out_edges[q].iter().filter(|&&e| g.edges[e].to == qn).count();
+        assert_eq!(q_to_qn, 1, "the output-to-output arc made once");
     }
 
     /// Rule (`Graph::makePinVertices`: a bidirect top-level port is two vertices, load then
