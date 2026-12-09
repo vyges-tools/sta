@@ -261,8 +261,13 @@ pub struct CheckEnd {
     /// The target clock path: the check edge's from vertex and an index into its paths.
     pub tgt_vertex: usize,
     pub tgt_path: usize,
-    /// `PathEndCheck::requiredTime`.
+    /// `PathEndCheck::requiredTime`, or a path delay end's `PathEndPathDelay::requiredTime`.
     pub required: f32,
+    /// A `PathEndPathDelay` with this check's arc (a path delay completing at the pin): its id.
+    pub path_delay: Option<usize>,
+    /// `PathEnd::ignoreClkLatency`: the path delay ignores clock latency and the path is not a
+    /// clock path.
+    pub ignore_clk_latency: bool,
 }
 
 impl CheckEnd {
@@ -2221,7 +2226,8 @@ impl<'g, 'a> Search<'g, 'a> {
     /// takes requireds from: not at a port with an output delay, not for an unclocked path, a path
     /// under a false path `-to` the pin, or a clock pair in different clock groups; a path delay
     /// completing at the pin makes a `PathEndPathDelay` instead, and a latch's data pin a
-    /// `PathEndLatchCheck` — neither is listed.
+    /// `PathEndLatchCheck` (not listed). The path delay end keeps the check's arc and target clock
+    /// path and is listed in its place, with `path_delay` set.
     pub fn check_ends(&self, v: usize) -> Vec<CheckEnd> {
         let mut out = Vec::new();
         let name = &self.graph.vname(v);
@@ -2234,10 +2240,8 @@ impl<'g, 'a> Search<'g, 'a> {
             }
             let Some(src_edge) = path.tag.clk_edge else { continue };
             let mm = path.tag.mm;
-            if self.sdc.path_delay_to_with(&self.first_to, path.tag.states, name, true, mm).is_some() {
-                continue;
-            }
-            if mm == MAX && self.latch_data[v] {
+            let path_delay = self.sdc.path_delay_to_with(&self.first_to, path.tag.states, name, true, mm);
+            if path_delay.is_none() && mm == MAX && self.latch_data[v] {
                 continue;
             }
             for &e in self.graph.in_edges[v].iter().rev() {
@@ -2259,8 +2263,16 @@ impl<'g, 'a> Search<'g, 'a> {
                         if !self.sdc.same_clock_group(src_edge / 2, tgt_edge / 2) {
                             continue;
                         }
-                        let required = if mm == MAX { self.setup_check_required(path, name, src_edge, e, k, tgt_v, tgt) } else { self.hold_check_required(path, name, src_edge, e, k, tgt_v, tgt) };
-                        out.push(CheckEnd { path: i, edge: e, arc: k, tgt_vertex: tgt_v, tgt_path: j, required });
+                        let required = match path_delay {
+                            Some(id) => {
+                                let unc = self.sdc.check_clk_uncertainty(Some(src_edge), tgt_edge, mm);
+                                self.path_delay_required(path, id, self.check_margin(e, k, mm), self.tgt_clk_delay(tgt), unc, self.check_crpr(path, tgt_v, tgt))
+                            }
+                            None if mm == MAX => self.setup_check_required(path, name, src_edge, e, k, tgt_v, tgt),
+                            None => self.hold_check_required(path, name, src_edge, e, k, tgt_v, tgt),
+                        };
+                        let ignore_clk_latency = path_delay.is_some_and(|id| self.sdc.path_delays[id].ignore_clk_latency && !path.tag.is_clock);
+                        out.push(CheckEnd { path: i, edge: e, arc: k, tgt_vertex: tgt_v, tgt_path: j, required, path_delay, ignore_clk_latency });
                     }
                 }
             }
@@ -4248,6 +4260,13 @@ mod tests {
             assert_eq!(p.required, expect);
             // not the check's own required
             assert_ne!(p.required, s.setup_check_required(&p, "f1/D", p.tag.clk_edge.unwrap(), e, k, ckv, tgt));
+        }
+        // `visitCheckEnd`: the path delay end keeps the check arc, listed in the check's place
+        let ends = s.check_ends(dv);
+        let pd_ends: Vec<_> = ends.iter().filter(|c| s.paths[dv][c.path].tag.states == States(1)).collect();
+        assert!(!pd_ends.is_empty());
+        for c in pd_ends {
+            assert_eq!((c.path_delay, c.ignore_clk_latency, c.required), (Some(0), false, s.paths[dv][c.path].required));
         }
     }
 
