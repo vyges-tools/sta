@@ -178,6 +178,9 @@ pub struct Cell {
     pub is_clock_cell: bool,
     /// `is_macro_cell`.
     pub is_macro: bool,
+    /// `min_clock_tree_path` / `max_clock_tree_path` groups, in the order read: the macro's own
+    /// clock-tree delay to a clock port, for [`Cell::clk_tree_delay`].
+    pub clock_tree_paths: Vec<ClockTreePath>,
     /// `is_memory`, or a `memory` group (which sets it after the attribute is read).
     pub is_memory: bool,
     /// The cell has a `statetable` group (not read further).
@@ -237,6 +240,20 @@ pub struct InternalPower {
 }
 
 impl Cell {
+    /// `LibertyPort::clkTreeDelay(in_slew, rf, min_max)`: the first clock-tree-path group of `port`
+    /// and `mm` whose arc to `rf` comes from the same transition, its delay at `(in_slew, 0, 0)`;
+    /// 0 when none does. The arc to a transition is the LAST one made to it
+    /// (`TimingArcSet::arcTo`), so a non-unate or unstated sense never answers.
+    pub fn clk_tree_delay(&self, port: &str, in_slew: f32, rf: usize, mm: usize) -> f32 {
+        for set in self.clock_tree_paths.iter().filter(|s| s.port == port && s.mm == mm) {
+            let Some(arc) = set.arcs.iter().rev().find(|a| a.to_rf == rf).filter(|a| a.from_rf == rf) else { continue };
+            if let Model::Gate(g) = &arc.model {
+                return g.delay.as_ref().map_or(0.0, |t| t.find_value(in_slew, 0.0, 0.0));
+            }
+        }
+        0.0
+    }
+
     pub fn port(&self, name: &str) -> Option<&Port> {
         self.ports.iter().find(|p| p.name == name)
     }
@@ -727,6 +744,7 @@ impl Library {
                     if pins.is_empty() && bus_pins.is_empty() {
                         for t in &to_bits {
                             let function = cell.ports.iter().find(|p| &p.name == t).and_then(|p| p.function.clone());
+                            cell.clock_tree_paths.extend(self.read_clock_tree_path(t, tg)?);
                             let sets = self.read_timing(&cell, t, function.as_deref(), tg, &[])?;
                             cell.arc_set_senses.extend(sets.iter().map(|_| tg.attr_text("timing_sense")));
                             cell.arc_sets.extend(sets);
@@ -992,6 +1010,14 @@ pub struct Arc {
     pub model: Model,
 }
 
+/// A `min_` (`mm` MIN) or `max_clock_tree_path` (MAX) group of `port`: an arc set with no from port.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClockTreePath {
+    pub port: String,
+    pub mm: usize,
+    pub arcs: Vec<Arc>,
+}
+
 /// One timing arc set — a timing group from one related pin to one port.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArcSet {
@@ -1167,6 +1193,35 @@ impl Library {
             return Err(format!("table has {} values, its axes {want}", values.len()));
         }
         Ok(Table { axes, values })
+    }
+
+    /// `LibertyBuilder::makeClockTreePathArcs`: a clock-tree-path group of port `to` (it names no
+    /// related pin), `None` for any other group. Per transition with a model, the arcs by the
+    /// group's sense: the same transition, the opposite, or (non-unate or unstated) both, the
+    /// opposite last.
+    fn read_clock_tree_path(&self, to: &str, tg: &Group) -> Result<Option<ClockTreePath>, String> {
+        let mm = match tg.attr_text("timing_type").as_deref() {
+            Some("min_clock_tree_path") => MIN,
+            Some("max_clock_tree_path") => MAX,
+            _ => return Ok(None),
+        };
+        let mut arcs = Vec::new();
+        for (to_rf, word) in [(RISE, "rise"), (FALL, "fall")] {
+            let delay = tg.groups_of(&format!("cell_{word}")).next().map(|g| self.read_table(g, self.time_scale)).transpose()?;
+            let slew = tg.groups_of(&format!("{word}_transition")).next().map(|g| self.read_table(g, self.time_scale)).transpose()?;
+            if delay.is_none() && slew.is_none() {
+                continue;
+            }
+            let model = Model::Gate(GateModel { delay, slew });
+            let from: &[usize] = match tg.attr_text("timing_sense").as_deref() {
+                Some("positive_unate") => &[to_rf],
+                Some("negative_unate") => &[1 - to_rf],
+                Some("none") => &[],
+                _ => &[to_rf, 1 - to_rf],
+            };
+            arcs.extend(from.iter().map(|&from_rf| Arc { from_rf, to_rf, model: model.clone() }));
+        }
+        Ok(Some(ClockTreePath { port: to.to_string(), mm, arcs }))
     }
 
     /// The arc sets of one timing group to port `to`: its models per transition, its role and arcs

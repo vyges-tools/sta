@@ -1188,12 +1188,12 @@ impl<'g, 'a> Search<'g, 'a> {
         self.search_from(v) && self.graph.out_edges[v].iter().any(|&e| self.search_thru(e) && self.search_to(self.graph.edges[e].to))
     }
 
-    /// `Search::isEndpoint`: with fanin, and a timing check, or a constrained end (a top output, an
+    /// `Search::isEndpoint`: with fanin, and an enabled timing check (`hasEnabledChecks`), or a constrained end (a top output, an
     /// output delay), or no fanout, or a path delay's internal `-to` pin.
     pub fn is_endpoint(&self, v: usize) -> bool {
         let vx = &self.graph.vertices[v];
         let constrained = self.graph.is_port(v) && (!vx.is_driver || self.output_delay.contains_key(&self.graph.vname(v)));
-        let checks = self.graph.in_edges[v].iter().any(|&e| self.graph.is_timed_check(e));
+        let checks = self.graph.in_edges[v].iter().any(|&e| self.check_edge_enabled(e));
         self.has_fanin(v) && (checks || constrained || !self.has_fanout(v) || self.internal_to[v] || self.gated.contains_key(&v))
     }
 
@@ -1368,6 +1368,14 @@ impl<'g, 'a> Search<'g, 'a> {
         self.role(e).is_some_and(is_check_role)
     }
 
+    /// `VisitPathEnds::checkEdgeEnabled`: a timing check that is made — not from a constant pin
+    /// (`EvalPred::searchFrom`), and not off by its `when` under the constants
+    /// (`Sim::isDisabledCond`). A memory states one check per mode and gives an unused mode a
+    /// placeholder of hundreds of ns, which must not be checked with the mode pins tied.
+    pub(crate) fn check_edge_enabled(&self, e: usize) -> bool {
+        self.graph.is_timed_check(e) && !self.sim.disabled_cond[e] && (self.graph.sdc.constants.is_empty() || !self.graph.is_constant(self.graph.edges[e].from))
+    }
+
     /// The (at most two) arcs from `from_rf`, in arc order.
     pub(crate) fn arcs_from(&self, e: usize, from_rf: usize) -> Vec<ArcRef> {
         match self.graph.edges[e].kind {
@@ -1392,6 +1400,24 @@ impl<'g, 'a> Search<'g, 'a> {
     /// data path (`is_clk` false).
     fn check_margin(&self, e: usize, arc: usize, mm: usize) -> f32 {
         self.derated_delay(e, arc, false, mm, mm)
+    }
+
+    /// The clock-tree delay a macro states for its own clock pin, where its clock is ideal: 0 at any
+    /// other pin. The library's times include that tree and an ideal clock has none, so the
+    /// reference takes it out of the clock-to-Q (`PathVisitor::visitFromPath`) and of a check's
+    /// required time (`PathEndCheck::macroClkTreeDelay`). Read at the clock PATH's slew, the
+    /// vertex's own (`Path::slew`), not at the ideal clock's, which the clock-to-Q and the check are.
+    fn macro_clk_tree_delay(&self, ck_v: usize, ck: &Path) -> f32 {
+        if ck.tag.clk_edge.is_none_or(|e| self.propagated(e)) {
+            return 0.0;
+        }
+        let vx = &self.graph.vertices[ck_v];
+        let (Some(lib), Some(name), Some(port)) = (vx.lib, vx.cell.as_deref(), vx.port()) else { return 0.0 };
+        let cell = &self.graph.libs[lib].cells[name];
+        if !cell.is_macro {
+            return 0.0;
+        }
+        cell.clk_tree_delay(port, self.graph.slew[ck_v][ck.tag.rf][ck.tag.mm], ck.tag.rf, ck.tag.mm)
     }
 
     /// `Graph::arcDelay`: edge `e`'s delay on arc `arc` (an index into its arc set) for min/max `mm`.
@@ -1452,6 +1478,7 @@ impl<'g, 'a> Search<'g, 'a> {
                 if !from.tag.is_clock || from.tag.clk_edge.is_none() {
                     return None;
                 }
+                let delay = delay - self.macro_clk_tree_delay(from_v, from);
                 // `clkInfoWithCrprClkPath`: only while CRPR is active
                 let crpr = from.tag.crpr.or(Some(CrprPath { vertex: from_v, rf: from.tag.rf, mm, clk_edge: from.tag.clk_edge.unwrap() })).filter(|c| self.crpr_active() && self.propagated(c.clk_edge));
                 // `fromRegClkTag`: the states of the path delays from the clock pin (or the
@@ -2186,7 +2213,7 @@ impl<'g, 'a> Search<'g, 'a> {
     /// timing check at the pin (`visitOutputDelayEnd` / `visitCheckEnd`), not a path delay alone.
     pub(crate) fn has_target_clock(&self, v: usize) -> bool {
         let name = &self.graph.vname(v);
-        (self.graph.is_port(v) && self.output_delay.get(name).is_some_and(|d| !d.is_empty())) || self.graph.in_edges[v].iter().any(|&e| self.graph.is_timed_check(e))
+        (self.graph.is_port(v) && self.output_delay.get(name).is_some_and(|d| !d.is_empty())) || self.graph.in_edges[v].iter().any(|&e| self.check_edge_enabled(e))
     }
 
     /// `PathEndCheck::requiredTime` of a max path at check edge `e`, arc `k`, against target clock
@@ -2202,7 +2229,7 @@ impl<'g, 'a> Search<'g, 'a> {
         let tgt_clk_arrival = (((0.0 + latency) + self.accting(src_edge, tgt_edge).required[ACCT_SETUP]) + unc) + mcp;
         let margin = self.check_margin(e, k, MAX);
         let crpr = self.check_crpr(path, tgt_v, tgt);
-        (tgt_clk_arrival - (margin + 0.0)) + crpr
+        (tgt_clk_arrival - (margin + self.macro_clk_tree_delay(tgt_v, tgt))) + crpr
     }
 
     /// `PathEndCheck::requiredTime` of a min path (a hold or removal check): the target clock
@@ -2216,7 +2243,7 @@ impl<'g, 'a> Search<'g, 'a> {
         let tgt_clk_arrival = (((0.0 + latency) + self.accting(src_edge, tgt_edge).required[ACCT_HOLD]) + unc) + mcp;
         let margin = self.check_margin(e, k, MIN);
         let crpr = self.check_crpr(path, tgt_v, tgt);
-        (tgt_clk_arrival + (margin - 0.0)) + (0.0 - crpr)
+        (tgt_clk_arrival + (margin - self.macro_clk_tree_delay(tgt_v, tgt))) + (0.0 - crpr)
     }
 
     /// The `PathEndCheck` ends of vertex `v`, in the order `VisitPathEnds::visitClkedPathEnds`
@@ -2246,7 +2273,7 @@ impl<'g, 'a> Search<'g, 'a> {
             }
             for &e in self.graph.in_edges[v].iter().rev() {
                 let roles: &[Role] = if mm == MAX { &[Role::Setup, Role::Recovery] } else { &[Role::Hold, Role::Removal] };
-                if !self.role(e).is_some_and(|r| roles.contains(&r)) {
+                if !self.role(e).is_some_and(|r| roles.contains(&r)) || !self.check_edge_enabled(e) {
                     continue;
                 }
                 let EdgeKind::Gate { set } = self.graph.edges[e].kind else { continue };
@@ -2343,7 +2370,7 @@ impl<'g, 'a> Search<'g, 'a> {
             // (`visitCheckEnd`), and recovery takes setup's cycle accounting (`setSetupAccting`).
             // An asynchronous reset's release is checked here, as a data pin is.
             for &e in self.graph.in_edges[v].iter().rev() {
-                if !matches!(self.role(e), Some(Role::Setup | Role::Recovery)) {
+                if !matches!(self.role(e), Some(Role::Setup | Role::Recovery)) || !self.check_edge_enabled(e) {
                     continue;
                 }
                 let EdgeKind::Gate { set } = self.graph.edges[e].kind else { continue };
@@ -2541,7 +2568,7 @@ impl<'g, 'a> Search<'g, 'a> {
     fn unclocked_check_ends(&self, v: usize, i: usize, path: &Path, req: &mut [f32]) {
         let role = if path.tag.mm == MAX { Role::Setup } else { Role::Hold };
         for &e in self.graph.in_edges[v].iter().rev() {
-            if self.role(e) != Some(role) {
+            if self.role(e) != Some(role) || !self.check_edge_enabled(e) {
                 continue;
             }
             let EdgeKind::Gate { set } = self.graph.edges[e].kind else { continue };
@@ -2625,7 +2652,7 @@ impl<'g, 'a> Search<'g, 'a> {
         }
         // Hold and removal checks alike (removal takes hold's cycle accounting, `setHoldAccting`).
         for &e in self.graph.in_edges[v].iter().rev() {
-            if !matches!(self.role(e), Some(Role::Hold | Role::Removal)) {
+            if !matches!(self.role(e), Some(Role::Hold | Role::Removal)) || !self.check_edge_enabled(e) {
                 continue;
             }
             let EdgeKind::Gate { set } = self.graph.edges[e].kind else { continue };
@@ -3777,6 +3804,102 @@ mod tests {
         assert_eq!(path(&s, v("f1/Q"), RISE, false).arrival, 0.0 + 0.3f32 * 1e-9, "launched at the edge");
         let d = path(&s, v("f2/D"), RISE, false);
         assert_eq!(d.required, (0.0 + 1e-9f32) - 0.05e-9, "captured at the edge, less the setup");
+    }
+
+    /// Rule (`VisitPathEnds::checkEdgeEnabled`, `Sim::isDisabledCond`): with W tied 1 the checks
+    /// under `!W` are not made, setup and hold alike, whether read as the requireds or listed as
+    /// ends; with W tied 0 or free they are. With every check of the pin off there is no required.
+    #[test]
+    fn a_check_whose_condition_the_constants_make_false_is_not_made() {
+        let group = |kind: &str, when: &str, ns: f32| {
+            format!("timing () {{ related_pin : \"CLK\"; timing_type : {kind}; when : \"{when}\"; rise_constraint (scalar) {{ values (\"{ns}\"); }} fall_constraint (scalar) {{ values (\"{ns}\"); }} }}")
+        };
+        let d0 = LIB.find("pin (D) {").unwrap();
+        let q0 = LIB.find("pin (Q) {").unwrap();
+        // (setup required, hold required, the ends listed) of f2/D
+        let times = |groups: &str, w: Option<bool>| {
+            let lib = format!("{}pin (W) {{ direction : input; capacitance : 0.001; }} pin (D) {{ direction : input; capacitance : 0.001; {groups} }} {}", &LIB[..d0], &LIB[q0..]);
+            let libs = vec![Library::read(&crate::liberty_parse::parse(&lib).unwrap()).unwrap()];
+            let (_, mut netlist, mut sdc) = design();
+            sdc.clocks[0].propagated = false;
+            netlist.ports.push(("w".into(), PortDir::Input));
+            netlist.nets.push(Net { name: "w".into(), pins: vec![Conn::Inst(2, "W".into()), Conn::Port(3)] }.into());
+            let mut g = Graph::build(&libs, &netlist).unwrap();
+            if let Some(w) = w {
+                g.sdc.constants.insert("f2/W".into(), w);
+                g.sdc.constants.insert("w".into(), w);
+            }
+            g.find_delays(&HashMap::new(), None).unwrap();
+            let mut s = Search::in_graph_order(&g, &sdc);
+            s.find_arrivals().unwrap();
+            s.find_requireds().unwrap();
+            let d = (0..g.vertices.len()).position(|x| g.vname(x) == "f2/D").unwrap();
+            (s.required_rf(d, RISE, MAX) * 1e9, s.required_rf(d, RISE, MIN) * 1e9, s.check_ends(d).len())
+        };
+        let near = |got: f32, want: f32, what: &str| assert!((got - want).abs() < 1e-4, "{what}: {got}, want {want}");
+        let both = group("setup_rising", "W", 0.05) + &group("setup_rising", "!W", 500.0) + &group("hold_rising", "W", 0.02) + &group("hold_rising", "!W", 500.0);
+        let tied = times(&both, Some(true));
+        near(tied.0, 0.95, "W = 1 setup");
+        near(tied.1, 0.02, "W = 1 hold");
+        assert_eq!(tied.2, 4, "an end per transition, setup and hold");
+        for w in [Some(false), None] {
+            let t = times(&both, w);
+            near(t.0, -499.0, "setup");
+            near(t.1, 500.0, "hold");
+            assert_eq!(t.2, if w.is_none() { 8 } else { 4 });
+        }
+        let off = times(&(group("setup_rising", "!W", 500.0) + &group("hold_rising", "!W", 500.0)), Some(true));
+        assert_eq!(off.2, 0);
+        assert!(off.0 > 1e20 && off.1 < -1e20, "no check made: {} {}", off.0, off.1);
+    }
+
+    /// Rule (`PathVisitor::visitFromPath`, `PathEndCheck::requiredTimeNoCrpr`,
+    /// `LibertyPort::clkTreeDelay`): on an ideal clock a macro's own clock-tree delay comes out of
+    /// its clock-to-Q (the tree of the path's analysis) and of the required time of its checks (the
+    /// tree of the CAPTURE path's analysis: early for setup, late for hold). It is read at the slew
+    /// that reaches the clock pin (here the tables are 0.02 or 0.03 ns plus the slew). A propagated
+    /// clock, or a cell not marked `is_macro_cell`, keeps the library's times.
+    #[test]
+    fn an_ideal_clock_takes_a_macros_own_clock_tree_out() {
+        let tree = |kind: &str, ns: f32| {
+            let t = format!("index_1 (\"0, 1\"); values (\"{ns}, {}\");", ns + 1.0);
+            format!("timing () {{ timing_type : {kind}_clock_tree_path; timing_sense : positive_unate; cell_rise (s) {{ {t} }} cell_fall (s) {{ {t} }} }}")
+        };
+        let i = LIB.find("cell (dff)").unwrap();
+        let (head, dff) = LIB.split_at(i);
+        let ck = dff.find("pin (CLK) {").unwrap() + "pin (CLK) {".len();
+        let lib = |macro_attr: &str| {
+            let head = head.replacen("library (t) {", "library (t) { lu_table_template (s) { variable_1 : input_net_transition; index_1 (\"0, 1\"); }", 1);
+            let dff = format!("{} {} {} {}", &dff[..ck], tree("min", 0.02), tree("max", 0.03), &dff[ck..]);
+            format!("{head}{}", dff.replacen("cell (dff) {", &format!("cell (dff) {{ {macro_attr}"), 1))
+        };
+        let times = |lib: &str, propagated: bool| {
+            let (_, netlist, mut sdc) = design();
+            let libs = vec![Library::read(&crate::liberty_parse::parse(lib).unwrap()).unwrap()];
+            sdc.clocks[0].propagated = propagated;
+            let mut g = Graph::build(&libs, &netlist).unwrap();
+            g.find_delays(&HashMap::new(), None).unwrap();
+            let v = |n: &str| (0..g.vertices.len()).position(|x| g.vname(x) == n).unwrap();
+            let slew = g.slew[v("f1/CLK")][RISE][MAX] * 1e9;
+            let slew2 = g.slew[v("f2/CLK")][RISE][MIN] * 1e9;
+            let mut s = Search::in_graph_order(&g, &sdc);
+            s.find_arrivals().unwrap();
+            s.find_requireds().unwrap();
+            let ns = |x: f32| x * 1e9;
+            let hold = *s.paths[v("f2/D")].iter().find(|p| p.tag.rf == RISE && p.tag.mm == MIN && !p.tag.is_clock).unwrap();
+            (ns(path(&s, v("f1/Q"), RISE, false).arrival), ns(path(&s, v("f2/D"), RISE, false).required), ns(hold.required), slew, slew2)
+        };
+        let near = |got: f32, want: f32, what: &str| assert!((got - want).abs() < 1e-5, "{what}: {got}, want {want}");
+        let plain = times(LIB, false);
+        let m = times(&lib("is_macro_cell : true;"), false);
+        assert!(m.3 > 0.0 && m.4 > 0.0, "the clock buffers give the pin a slew of its own: {} {}", m.3, m.4);
+        near(m.0, plain.0 - (0.03 + m.3), "clock-to-Q");
+        near(m.1, plain.1 - (0.02 + m.4), "setup required");
+        near(m.2, plain.2 - (0.03 + m.4), "hold required");
+        let unmarked = times(&lib(""), false);
+        assert_eq!((unmarked.0, unmarked.1, unmarked.2), (plain.0, plain.1, plain.2), "not a macro");
+        let (p, q) = (times(LIB, true), times(&lib("is_macro_cell : true;"), true));
+        assert_eq!((p.0, p.1, p.2), (q.0, q.1, q.2), "a propagated clock");
     }
 
     /// Rule (`thruClkInfo` → `ClkInfo::latency`; `clkPathArrival`; `checkTgtClkDelay`): an ideal
