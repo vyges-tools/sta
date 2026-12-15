@@ -1650,14 +1650,15 @@ impl<'a> Graph<'a> {
                 cell.arc_sets.iter().filter(|s| s.to == drive.to_port).min_by_key(|s| pos(&s.from)).map(|s| s.from.clone()).ok_or_else(|| format!("set_driving_cell: no arc into {}/{}", drive.cell, drive.to_port))?
             }
         };
-        let arcs: Vec<crate::liberty::Arc> = cell.arc_sets.iter().filter(|s| s.from == from_port && s.to == drive.to_port && !s.role.is_timing_check()).flat_map(|s| s.arcs.iter().cloned()).collect();
+        let arcs: Vec<(&crate::liberty::ArcSet, usize)> = cell.arc_sets.iter().filter(|s| s.from == from_port && s.to == drive.to_port && !s.role.is_timing_check()).flat_map(|s| (0..s.arcs.len()).map(move |k| (s, k))).collect();
         for mm in [MIN, MAX] {
             for rf in [RISE, FALL] {
                 let (pin_cap, wire_cap, pe) = self.parasitic_load(v, rf, mm, parasitics, index);
                 let elmores = LoadElmores::new(pe.as_ref());
                 let load_cap = pin_cap + wire_cap;
-                for arc in arcs.iter().filter(|a| a.to_rf == rf) {
-                    let Model::Gate(model) = &arc.model else { continue };
+                for &(set, k) in arcs.iter().filter(|(s, k)| s.arcs[*k].to_rf == rf) {
+                    let arc = &set.arcs[k];
+                    let Some(model) = set.gate_model(k, mm) else { continue };
                     let from_slew = drive.from_slews[arc.from_rf];
                     let (intrinsic, _) = model.gate_delay(from_slew, 0.0);
                     let l = &self.libs[li];
@@ -1983,11 +1984,11 @@ impl<'a> Graph<'a> {
             return false;
         }
         let Some(drvr_lib) = self.vertices[v].lib else { return false };
-        let arcs = &self.arc_set(e, set).arcs;
+        let arc_set = self.arc_set(e, set);
         let mut changed = false;
         for mm in [MIN, MAX] {
-            for (k, arc) in arcs.iter().enumerate() {
-                let Model::Gate(model) = &arc.model else { continue };
+            for (k, arc) in arc_set.arcs.iter().enumerate() {
+                let Some(model) = arc_set.gate_model(k, mm) else { continue };
                 let rf = arc.to_rf;
                 let in_slew = self.slew[from][arc.from_rf][mm];
                 let (pin_cap, wire_cap, pe) = self.parasitic_load(v, rf, mm, parasitics, index);
@@ -2346,7 +2347,7 @@ impl<'a> Graph<'a> {
         // the reverse of the cell's arc-set order.
         for &e in fanin.iter().rev() {
             let EdgeKind::Gate { set } = self.edges[e].kind else { continue };
-            let arcs = &self.arc_set(e, set).arcs;
+            let arc_set = self.arc_set(e, set);
             let from = self.edges[e].from;
             // `findDriverEdgeDelays`: no arc from a constant pin (`DcalcPred::searchFrom`), and
             // none through a register set/clear arc (`DcalcPred::searchThru`: disabled while
@@ -2367,8 +2368,8 @@ impl<'a> Graph<'a> {
             // computes no delay and merges no slew ([`crate::search::dcalc_thru_arc`]).
             let sim = crate::search::dcalc_edge_sim(self, e);
             for mm in [MIN, MAX] {
-                for (k, arc) in arcs.iter().enumerate() {
-                    let Model::Gate(model) = &arc.model else { continue };
+                for (k, arc) in arc_set.arcs.iter().enumerate() {
+                    let Some(model) = arc_set.gate_model(k, mm) else { continue };
                     if !crate::search::dcalc_thru_arc(self, e, sim, arc.from_rf, arc.to_rf) {
                         continue;
                     }
@@ -3325,6 +3326,33 @@ mod tests {
         assert_eq!(g.slew[u1a][RISE][MAX], slew);
         let e = g.out_edges[a].iter().copied().find(|&e| g.edges[e].to == u1a).unwrap();
         assert_eq!(g.delay[e][RISE][MAX], gate - intrinsic);
+    }
+
+    /// Rule (`TimingArc::model`, read by `findInputArcDelay` and `findLatchEdgeDelays`): a driving
+    /// cell's arc and a latch's D -> Q arc are timed with their retaining table in the min
+    /// analysis, with their own in the max.
+    #[test]
+    fn a_driving_cell_and_a_latch_d_to_q_take_their_retaining_delay() {
+        let one = |k: &str, v: &str| format!("{k} (scalar) {{ values (\"{v}\"); }}");
+        let arc = one("cell_rise", "0.3") + &one("rise_transition", "0.1") + &one("retaining_rise", "0.2") + &one("retain_rise_slew", "0.04");
+        let lib = format!(
+            r#"library (l) {{ time_unit : "1ns"; capacitive_load_unit (1, pf);
+              cell (buf) {{ pin (A) {{ direction : input; }}
+                pin (X) {{ direction : output; function : "A"; timing () {{ related_pin : "A"; timing_sense : positive_unate; {arc} }} }} }}
+              cell (lat) {{ latch (IQ, IQN) {{ enable : "G"; data_in : "D"; }} pin (G) {{ direction : input; }} pin (D) {{ direction : input; }}
+                pin (Q) {{ direction : output; function : "IQ"; timing () {{ related_pin : "D"; timing_sense : positive_unate; {arc} }} }} }} }}"#
+        );
+        let libs = [Library::read(&crate::liberty_parse::parse(&lib).unwrap()).unwrap()];
+        let pin = |p: &str| Conn::Inst(0, p.into());
+        let nl = Netlist { insts: vec![crate::netlist::inst("l1", "lat")], ports: vec![("d".into(), PortDir::Input)], nets: vec![Net { name: "d".into(), pins: vec![Conn::Port(0), pin("D")] }.into()] };
+        let pins: HashMap<String, Vec<String>> = [("lat".to_string(), vec!["G".into(), "D".into(), "Q".into()])].into();
+        let mut g = Graph::build_with_pins(&libs, &nl, Some(&pins)).unwrap();
+        g.sdc.input_drive.insert("d".into(), InputDrive { cell: "buf".into(), from_port: None, to_port: "X".into(), from_slews: [0.0; 2] });
+        g.find_delays(&HashMap::new(), None).unwrap();
+        let v = |n: &str| (0..g.vertices.len()).position(|x| g.vname(x) == n).unwrap();
+        assert_eq!((g.slew[v("d")][RISE][MIN], g.slew[v("d")][RISE][MAX]), (0.04 * 1e-9, 0.1 * 1e-9), "the driving cell's slew");
+        let e = g.in_edges[v("l1/Q")].iter().copied().find(|&e| g.edges[e].from == v("l1/D")).unwrap();
+        assert_eq!((g.delay[e][0][MIN], g.delay[e][0][MAX]), (0.2 * 1e-9, 0.3 * 1e-9), "D -> Q");
     }
 
     /// Rule (seedNoDrvrCellSlew, inputPortDelay): an input port's slew is its

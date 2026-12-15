@@ -1028,9 +1028,24 @@ pub struct ArcSet {
     /// `when`, as text.
     pub cond: Option<String>,
     pub arcs: Vec<Arc>,
+    /// `TimingArcAttrs::retainModel`, per output transition: the group's `retaining_rise` /
+    /// `retaining_fall` tables (the contamination delay) with their slew; `None` with neither.
+    pub retain: Option<Box<[Option<GateModel>; 2]>>,
 }
 
 impl ArcSet {
+    /// `TimingArc::model(scene, min_max)`: the gate model arc `k` is timed with — in the min
+    /// analysis its transition's retaining model, when the group states one; else the arc's own.
+    /// `None` for a check.
+    pub fn gate_model(&self, k: usize, mm: usize) -> Option<&GateModel> {
+        let arc = &self.arcs[k];
+        let Model::Gate(own) = &arc.model else { return None };
+        match &self.retain {
+            Some(r) if mm == MIN => Some(r[arc.to_rf].as_ref().unwrap_or(own)),
+            _ => Some(own),
+        }
+    }
+
     /// `TimingRole::isTimingCheckBetween`: a timing check between two pins — every check but a
     /// pulse width or a minimum period (one-pin checks). `Graph::makePortInstanceEdges` marks the
     /// to pin of such an edge as having checks (`hasChecks`) and makes a check to a bidirect pin
@@ -1231,9 +1246,16 @@ impl Library {
         let sense = tg.attr_text("timing_sense");
         let cond = tg.attr_text("when");
         let mut models: [Option<Model>; 2] = [None, None];
+        let mut retain: [Option<GateModel>; 2] = [None, None];
         for (rf, word) in [(RISE, "rise"), (FALL, "fall")] {
             let delay = tg.groups_of(&format!("cell_{word}")).next().map(|g| self.read_table(g, self.time_scale)).transpose()?;
             let slew = tg.groups_of(&format!("{word}_transition")).next().map(|g| self.read_table(g, self.time_scale)).transpose()?;
+            // `makeRetainTableModels`: a retaining delay table; its slew is `retain_*_slew`, else
+            // the arc's own transition table.
+            if let Some(g) = tg.groups_of(&format!("retaining_{word}")).next() {
+                let own = tg.groups_of(&format!("retain_{word}_slew")).next().map(|g| self.read_table(g, self.time_scale)).transpose()?;
+                retain[rf] = Some(GateModel { delay: Some(self.read_table(g, self.time_scale)?), slew: own.or_else(|| slew.clone()) });
+            }
             if delay.is_some() || slew.is_some() {
                 models[rf] = Some(Model::Gate(GateModel { delay, slew }));
             }
@@ -1252,6 +1274,7 @@ impl Library {
         if related.is_empty() {
             return Ok(Vec::new());
         }
+        let retain = retain.iter().any(Option::is_some).then(|| Box::new(retain));
         let mut out = Vec::new();
         for from in related {
             let in_clock = seq.is_some_and(|(_, _, clk)| identifiers(clk).contains(from));
@@ -1260,9 +1283,9 @@ impl Library {
             }
             let from_transition = |from_rf: usize, role: Role| -> ArcSet {
                 let arcs = (0..2).filter_map(|to_rf| models[to_rf].clone().map(|model| Arc { from_rf, to_rf, model })).collect();
-                ArcSet { from: from.clone(), to: to.to_string(), role, timing_type: timing_type.clone(), cond: cond.clone(), arcs }
+                ArcSet { from: from.clone(), to: to.to_string(), role, timing_type: timing_type.clone(), cond: cond.clone(), arcs, retain: None }
             };
-            let set = match timing_type.as_str() {
+            let mut set = match timing_type.as_str() {
                 // `LibertyBuilder::makeLatchDtoQArcs`: per output transition with a model, from the
                 // same transition (the opposite for negative_unate). The sense (OpenSTA 102fc163
                 // #556, in the f11b4276 pin): the group's `timing_sense`; else the `data_in` sense
@@ -1273,7 +1296,7 @@ impl Library {
                         None => latch_d_to_q_inferred_negative(cell, function, from)?,
                     };
                     let arcs = [RISE, FALL].into_iter().filter_map(|to_rf| models[to_rf].clone().map(|model| Arc { from_rf: if negative { 1 - to_rf } else { to_rf }, to_rf, model })).collect();
-                    ArcSet { from: from.clone(), to: to.to_string(), role: Role::LatchDtoQ, timing_type: timing_type.clone(), cond: cond.clone(), arcs }
+                    ArcSet { from: from.clone(), to: to.to_string(), role: Role::LatchDtoQ, timing_type: timing_type.clone(), cond: cond.clone(), arcs, retain: None }
                 }
                 "combinational" | "combinational_rise" | "combinational_fall" => {
                     let (to_rise, to_fall) = match timing_type.as_str() {
@@ -1327,7 +1350,7 @@ impl Library {
                         }
                         _ => return Err(format!("cell {}: a combinational arc {from} -> {to}: timing_sense {} is not modelled", cell.name, derived.unwrap_or_default())),
                     }
-                    ArcSet { from: from.clone(), to: to.to_string(), role: Role::Combinational, timing_type: timing_type.clone(), cond: cond.clone(), arcs }
+                    ArcSet { from: from.clone(), to: to.to_string(), role: Role::Combinational, timing_type: timing_type.clone(), cond: cond.clone(), arcs, retain: None }
                 }
                 "rising_edge" | "falling_edge" => {
                     let from_rf = if timing_type == "rising_edge" { RISE } else { FALL };
@@ -1354,18 +1377,19 @@ impl Library {
                         Some("negative_unate") => vec![Arc { from_rf: opp, to_rf, model: m }],
                         _ => vec![Arc { from_rf: to_rf, to_rf, model: m.clone() }, Arc { from_rf: opp, to_rf, model: m }],
                     };
-                    ArcSet { from: from.clone(), to: to.to_string(), role: Role::RegSetClr, timing_type: timing_type.clone(), cond: cond.clone(), arcs }
+                    ArcSet { from: from.clone(), to: to.to_string(), role: Role::RegSetClr, timing_type: timing_type.clone(), cond: cond.clone(), arcs, retain: None }
                 }
-                t if t.starts_with("three_state_enable") => ArcSet { from: from.clone(), to: to.to_string(), role: Role::TristateEnable, timing_type: timing_type.clone(), cond: cond.clone(), arcs: Vec::new() },
-                t if t.starts_with("three_state_disable") => ArcSet { from: from.clone(), to: to.to_string(), role: Role::TristateDisable, timing_type: timing_type.clone(), cond: cond.clone(), arcs: Vec::new() },
+                t if t.starts_with("three_state_enable") => ArcSet { from: from.clone(), to: to.to_string(), role: Role::TristateEnable, timing_type: timing_type.clone(), cond: cond.clone(), arcs: Vec::new(), retain: None },
+                t if t.starts_with("three_state_disable") => ArcSet { from: from.clone(), to: to.to_string(), role: Role::TristateDisable, timing_type: timing_type.clone(), cond: cond.clone(), arcs: Vec::new(), retain: None },
                 "min_pulse_width" | "minimum_period" | "skew_rising" | "skew_falling" | "non_seq_setup_rising" | "non_seq_setup_falling" | "non_seq_hold_rising" | "non_seq_hold_falling" | "min_clock_tree_path" | "max_clock_tree_path" => {
-                    ArcSet { from: from.clone(), to: to.to_string(), role: Role::Other, timing_type: timing_type.clone(), cond: cond.clone(), arcs: Vec::new() }
+                    ArcSet { from: from.clone(), to: to.to_string(), role: Role::Other, timing_type: timing_type.clone(), cond: cond.clone(), arcs: Vec::new(), retain: None }
                 }
                 // `LibertyBuilder::makeTimingArcs` makes NO arc set for `nochange_*`,
                 // `retaining_time` or an unknown `timing_type` (LibertyReader warns 1244 on the
                 // last): no edge in the graph, nothing for the search to see.
                 _ => continue,
             };
+            set.retain.clone_from(&retain);
             out.push(set);
         }
         Ok(out)

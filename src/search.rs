@@ -2856,6 +2856,7 @@ mod tests {
             timing_type: "combinational".into(),
             cond: None,
             arcs: rfs.iter().map(|&rf| crate::liberty::Arc { from_rf: rf, to_rf: rf, model: crate::liberty::Model::Check(crate::table::Table { axes: vec![], values: vec![0.0] }) }).collect(),
+            retain: None,
         };
         assert_eq!(arc_to_edges(&set(&[1])), [false, true]);
         assert_eq!(arc_to_edges(&set(&[0, 1])), [true, true]);
@@ -3804,6 +3805,35 @@ mod tests {
         assert_eq!(path(&s, v("f1/Q"), RISE, false).arrival, 0.0 + 0.3f32 * 1e-9, "launched at the edge");
         let d = path(&s, v("f2/D"), RISE, false);
         assert_eq!(d.required, (0.0 + 1e-9f32) - 0.05e-9, "captured at the edge, less the setup");
+    }
+
+    /// Rule (`TimingArc::model`, `LibertyReader::makeRetainTableModels`): the min analysis times an
+    /// arc with its `retaining_*` table when the group states one, its slew from `retain_*_slew`,
+    /// else the arc's own transition table; the max analysis never does; a transition with no
+    /// retaining table keeps its own.
+    #[test]
+    fn the_min_analysis_takes_an_arcs_retaining_delay() {
+        let q0 = LIB.find("pin (Q) {").unwrap();
+        let own = r#"cell_rise (scalar) { values ("0.3"); } rise_transition (scalar) { values ("0.1"); } cell_fall (scalar) { values ("0.35"); } fall_transition (scalar) { values ("0.1"); }"#;
+        let times = |retain: &str| {
+            let lib = format!("{}pin (Q) {{ direction : output; function : \"IQ\"; timing () {{ related_pin : \"CLK\"; timing_type : rising_edge; {own} {retain} }} }} }} }}", &LIB[..q0]);
+            let libs = vec![Library::read(&crate::liberty_parse::parse(&lib).unwrap()).unwrap()];
+            let (_, netlist, mut sdc) = design();
+            sdc.clocks[0].propagated = false;
+            let mut g = Graph::build(&libs, &netlist).unwrap();
+            g.find_delays(&HashMap::new(), None).unwrap();
+            let mut s = Search::in_graph_order(&g, &sdc);
+            s.find_arrivals().unwrap();
+            let q = (0..g.vertices.len()).position(|x| g.vname(x) == "f1/Q").unwrap();
+            let arr = |rf, mm| s.paths[q].iter().find(|p| p.tag.rf == rf && p.tag.mm == mm).unwrap().arrival * 1e9;
+            [arr(RISE, MAX), arr(RISE, MIN), arr(FALL, MIN), g.slew[q][RISE][MAX] * 1e9, g.slew[q][RISE][MIN] * 1e9]
+        };
+        let eq = |got: [f32; 5], want: [f32; 5]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5), "{got:?}, want {want:?}");
+        eq(times(""), [0.3, 0.3, 0.35, 0.1, 0.1]);
+        eq(times(r#"retaining_rise (scalar) { values ("0.2"); }"#), [0.3, 0.2, 0.35, 0.1, 0.1]);
+        eq(times(r#"retaining_rise (scalar) { values ("0.2"); } retain_rise_slew (scalar) { values ("0.04"); } retaining_fall (scalar) { values ("0.25"); }"#), [0.3, 0.2, 0.25, 0.1, 0.04]);
+        // a retaining slew alone states no retaining model
+        eq(times(r#"retain_rise_slew (scalar) { values ("0.04"); }"#), [0.3, 0.3, 0.35, 0.1, 0.1]);
     }
 
     /// Rule (`VisitPathEnds::checkEdgeEnabled`, `Sim::isDisabledCond`): with W tied 1 the checks

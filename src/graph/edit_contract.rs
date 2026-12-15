@@ -90,7 +90,7 @@ fn arc_set(from: &str, to: &str, role: Role, timing_type: &str) -> ArcSet {
     let arc = |rf: usize| LArc { from_rf: rf, to_rf: rf, model: ArcModel::Gate(GateModel { delay: None, slew: None }) };
     // the liberty reader gives `Other` (width, period, ...) no arcs
     let arcs = if role == Role::Other { Vec::new() } else { vec![arc(0), arc(1)] };
-    ArcSet { from: from.into(), to: to.into(), role, timing_type: timing_type.into(), cond: None, arcs }
+    ArcSet { from: from.into(), to: to.into(), role, timing_type: timing_type.into(), cond: None, arcs, retain: None }
 }
 
 /// A family cell with everything about it free; returns it and its LEF terminal order.
