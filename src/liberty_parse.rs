@@ -67,6 +67,26 @@ impl Group {
     pub fn name(&self) -> Option<String> {
         self.params.first().map(Value::text)
     }
+
+    /// For a `library` group: whether its `k_` scale factors leave every value as it is written.
+    /// The timer multiplies by `1 + k * (x - nom_x)` for process, voltage and temperature, `x` at the
+    /// default operating conditions (none: no scaling at all). So each product is exactly 1 when
+    /// `k` is 0, as memory generators write all of them, or when `x` is the nominal.
+    pub fn scale_factors_are_one(&self) -> bool {
+        let sets = std::iter::once(self).chain(self.groups_of("scaling_factors"));
+        let mut ks = sets.flat_map(|g| g.simple.iter().filter(|(n, _)| n.starts_with("k_")));
+        // A factor that is not a number is not known to be 0.
+        if ks.all(|(_, v)| v.float() == Some(0.0)) {
+            return true;
+        }
+        let Some(name) = self.attr_text("default_operating_conditions") else { return true };
+        let Some(oc) = self.groups_of("operating_conditions").find(|g| g.name().as_deref() == Some(name.as_str())) else {
+            return true;
+        };
+        [("process", "nom_process"), ("voltage", "nom_voltage"), ("temperature", "nom_temperature")]
+            .iter()
+            .all(|(at, nom)| oc.attr_float(at) == self.attr_float(nom))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -371,6 +391,28 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Rule: a value is multiplied by `1 + k * (x - nom_x)`. Zero factors scale nothing at any
+    // conditions (a generated memory's library writes 47 of them, all 0); others scale nothing
+    // only where the default operating conditions ARE the nominals, or where there are none.
+    #[test]
+    fn scale_factors_are_one_when_zero_or_at_the_nominals() {
+        let lib = |k: &str, op: &str, sets: &str| {
+            let text = format!(
+                "library (l) {{ k_process_cell_rise : {k} ; nom_process : 1.00 ; nom_temperature : 25.00 ; nom_voltage : 1.10 ;
+                   operating_conditions (typical) {{ {op} }} default_operating_conditions : typical ; {sets} }}"
+            );
+            parse(&text).expect("parses").scale_factors_are_one()
+        };
+        let (nominal, hot) = ("process : 1.00 ; voltage : 1.10 ; temperature : 25.00 ;", "process : 1.00 ; voltage : 1.10 ; temperature : 125.00 ;");
+        assert!(lib("1.2", nominal, ""));
+        assert!(!lib("1.2", hot, ""));
+        assert!(!lib("1.2", "process : 1.00 ; voltage : 0.95 ; temperature : 25.00 ;", ""));
+        assert!(lib("0.000", hot, ""));
+        assert!(!lib("0.000", hot, "scaling_factors (s) { k_temp_cell_rise : 0.1 ; }"));
+        assert!(lib("0.000", hot, "scaling_factors (s) { k_temp_cell_rise : 0.0 ; }"));
+        assert!(!lib("none", hot, ""), "a factor that is no number is not known to be 0");
+    }
 
     // Rule: a number is a WHOLE-token float match, read by strtof; `1ns`,
     // `a1` are words; a signed number is a number; an exponent may carry a sign.
