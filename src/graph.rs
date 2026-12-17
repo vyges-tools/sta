@@ -81,12 +81,12 @@ impl Vertex {
 /// What edits made in place changed ([`Graph::take_edited`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Edited {
-    /// The vertices made or deleted, and both ends of each edge made or deleted.
+    /// The vertices made or deleted, both ends of each edge made or deleted, and [`Edited::swapped`].
     pub vertices: std::collections::BTreeSet<usize>,
     /// The vertices made or deleted.
     pub remade: std::collections::BTreeSet<usize>,
-    /// An instance changed its cell.
-    pub swapped: bool,
+    /// The pins of each instance that changed its cell (the vertices stand, with the new cell's arcs).
+    pub swapped: std::collections::BTreeSet<usize>,
 }
 
 #[derive(Debug, Clone)]

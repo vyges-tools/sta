@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::graph::{EdgeKind, Graph, NetParasitics};
 use crate::liberty::Role;
 use crate::sdc::States;
-use crate::search::{prev_stands, CrprPath, HeldSearch, Path, Prev, Search, Tag, TagData, NO_PATHS};
+use crate::search::{link_stands, CrprPath, HeldSearch, Path, Prev, Search, Tag, TagData, NO_PATHS};
 
 /// A gate edge by its ends and its arc set (cell, set index); a wire edge by its ends.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -929,7 +929,7 @@ impl IncTimer {
                 .iter()
                 .filter(|p| !p.tag.crpr.is_some_and(|c| gone(c.vertex)))
                 .map(|p| {
-                    let prev = p.prev.filter(|q| !cut && prev_stands(g, v, q) && !gone(q.vertex));
+                    let prev = p.prev.filter(|q| !cut && link_stands(g, v, q, edited) && !gone(q.vertex));
                     let mut s = self.spath(g, &Path { prev, ..*p });
                     if let Some(q) = &mut s.prev {
                         for n in [&mut q.vertex_gen, &mut q.edge_gen] {
@@ -2774,7 +2774,7 @@ mod tests {
             c.hold()
         };
         let linked = |s: &Search<'_, '_>, v: usize| s.paths[v].iter().any(|p| p.prev.is_some());
-        let touched = |vs: &[usize], remade: &[usize]| Edited { vertices: vs.iter().copied().collect(), remade: remade.iter().copied().collect(), swapped: false };
+        let touched = |vs: &[usize], remade: &[usize]| Edited { vertices: vs.iter().copied().collect(), remade: remade.iter().copied().collect(), swapped: Default::default() };
         let resume = |inc: &mut IncTimer, h: HeldSearch, e: &Edited| -> (Vec<Vec<Path>>, Vec<u64>) {
             let mut r = h.resume(&g, &sdc, e).map_err(|e| e.1).unwrap();
             inc.import_paths_of(&mut r, e.vertices.iter().copied());
@@ -2794,6 +2794,14 @@ mod tests {
         moved.paths[v].iter_mut().for_each(|p| p.prev.as_mut().unwrap().edge = other);
         let (paths, _) = resume(&mut inc.clone(), moved.hold(), &touched(&[v], &[]));
         assert!(paths[v].iter().all(|p| p.prev.is_none()), "a dead link");
+        // Rule (`replaceEquivCellBefore`): the cell swapped, its edges standing, its arcs are new objects:
+        // the paths at its output stay, their links over its arcs go; a wire's link into its input stays
+        let of = |vs: &[usize]| Edited { swapped: vs.iter().copied().collect(), ..touched(vs, &[]) };
+        let x = at("b2/X");
+        assert!(linked(&s, x) && linked(&s, v));
+        let (paths, _) = resume(&mut inc.clone(), held(&s), &of(&[v, x]));
+        assert!(paths[x].len() == s.paths[x].len() && paths[x].iter().all(|p| p.prev.is_none()));
+        assert!(paths[v].iter().any(|p| p.prev.is_some()), "the wire into it is the same edge");
         // a pin deleted and another made at its id: no paths, and none ever stored
         let (paths, stored_at) = resume(&mut inc.clone(), held(&s), &touched(&[v], &[v]));
         assert_eq!((paths[v].len(), stored_at[v]), (0, NO_PATHS));
@@ -2813,7 +2821,7 @@ mod tests {
     }
 
     /// A search is not held over an edit that can change more than its paths: a pin of the clock
-    /// network, a swapped cell, a register made.
+    /// network, a swapped clock cell, a register made.
     #[test]
     fn a_held_search_refuses_an_edit_of_the_clock_network() {
         use crate::graph::Edited;
@@ -2825,8 +2833,12 @@ mod tests {
         let at = |n: &str| g.index()[n];
         let try_one = |e: &Edited| Search::in_graph_order(&g, &sdc).hold().resume(&g, &sdc, e).map(|_| ()).map_err(|e| e.1);
         assert_eq!(try_one(&Edited::default()), Ok(()));
-        assert_eq!(try_one(&Edited { swapped: true, ..Default::default() }), Err("a cell swapped"));
+        assert_eq!(try_one(&Edited { swapped: [at("b2/A"), at("b2/X")].into(), ..Default::default() }), Err("a register, latch or clock cell swapped"));
         assert_eq!(try_one(&Edited { vertices: [at("b2/A")].into(), ..Default::default() }), Err("a clock pin edited"), "the clock reaches every pin of the chain");
+        // with the clock off the chain a resized buffer is a plain gate: the search stands
+        let off = Sdc { clocks: vec![], input_delays: vec![], output_delays: vec![], path_delays: vec![] };
+        let e = Edited { swapped: [at("b2/A"), at("b2/X")].into(), ..Default::default() };
+        assert!(Search::in_graph_order(&g, &off).hold().resume(&g, &off, &e).is_ok());
     }
 
     // Rule (`connectPinAfter` / `disconnectPinBefore` read the net's drivers at the event): the

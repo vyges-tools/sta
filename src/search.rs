@@ -338,6 +338,12 @@ pub(crate) fn prev_stands(graph: &Graph<'_>, v: usize, q: &Prev) -> bool {
     graph.edges.get(q.edge).is_some_and(|e| !matches!(e.kind, EdgeKind::Free) && e.to == v && e.from == q.vertex)
 }
 
+/// [`prev_stands`], and the link's arc is the object it was: a swapped cell's arc sets are the new
+/// cell's even where its edges stand, so no link over one of its arcs is.
+pub(crate) fn link_stands(graph: &Graph<'_>, v: usize, q: &Prev, edited: &crate::graph::Edited) -> bool {
+    prev_stands(graph, v, q) && !(edited.swapped.contains(&v) && matches!(graph.edges[q.edge].kind, EdgeKind::Gate { .. }))
+}
+
 /// `ClkNetwork`: from every clock's source, over wires and combinational arcs, never into another
 /// clock's source.
 fn clock_network(graph: &Graph<'_>, sdc: &Sdc) -> Vec<bool> {
@@ -835,9 +841,6 @@ impl HeldSearch {
     /// Why the search cannot stand over the graph as `edited` left it.
     fn cannot_resume(&self, graph: &Graph<'_>, sdc: &Sdc, edited: &crate::graph::Edited) -> Option<&'static str> {
         let before = self.paths.len();
-        if edited.swapped {
-            return Some("a cell swapped");
-        }
         if !edited.vertices.is_empty() && sdc.path_delays.iter().any(|pd| pd.is_path_delay()) {
             return Some("path delays");
         }
@@ -858,6 +861,23 @@ impl HeldSearch {
             }
             if graph.is_constant(v) || sdc.clocks.iter().any(|c| !c.source.is_empty() && graph.vname_is(v, &c.source)) {
                 return Some("a constant or clock source made");
+            }
+        }
+        // A resized cell keeps its pins: what the search reads of a cell is its registers, latches and clock
+        // gates, the clock network through it and its arcs under constants. A plain gate off all of them
+        // changes none.
+        for &v in &edited.swapped {
+            if v < before && (self.clk_network[v] || self.is_reg_clk[v] || self.latch_data[v] || self.clock_leaf[v] || self.gated.contains_key(&v)) {
+                return Some("a register, latch or clock cell swapped");
+            }
+            if graph.is_free_vertex(v) {
+                continue;
+            }
+            if graph.is_constant(v) {
+                return Some("a cell with a constant pin swapped");
+            }
+            if gate_edges(v).any(|e| !matches!(graph.edges[e].kind, EdgeKind::Gate { set } if graph.arc_set(e, set).role == Role::Combinational)) {
+                return Some("a cell with more than combinational arcs swapped");
             }
         }
         None
@@ -897,11 +917,11 @@ impl HeldSearch {
                 stored_at[v] = NO_PATHS;
             } else {
                 for p in paths[v].iter_mut() {
-                    p.prev = p.prev.filter(|q| prev_stands(graph, v, q));
+                    p.prev = p.prev.filter(|q| link_stands(graph, v, q, edited));
                 }
             }
             // an edge id made again: no instance made has a constant pin, and a wire has no sense
-            if edited.remade.contains(&v) {
+            if edited.remade.contains(&v) || edited.swapped.contains(&v) {
                 for &e in graph.in_edges[v].iter().chain(graph.out_edges[v].iter()) {
                     sim.disabled_cond[e] = false;
                     sim.sense[e] = SimSense::Unknown;

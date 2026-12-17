@@ -765,7 +765,8 @@ impl<'a> Graph<'a> {
         let (fc, tc) = (cell(self.libs, fl, from), cell(self.libs, tl, to));
         b.swap_equiv = crate::incr::equiv_cells_arcs(fc, tc);
         if let Some(ed) = &mut self.edited {
-            ed.swapped = true;
+            ed.swapped.extend(vs.iter().copied());
+            ed.vertices.extend(vs.iter().copied());
         }
         if !b.swap_equiv {
             // every pin of the instance, in its order: an input's load vertex, an output's driver
