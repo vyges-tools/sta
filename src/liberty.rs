@@ -183,8 +183,11 @@ pub struct Cell {
     pub clock_tree_paths: Vec<ClockTreePath>,
     /// `is_memory`, or a `memory` group (which sets it after the attribute is read).
     pub is_memory: bool,
-    /// The cell has a `statetable` group (not read further).
+    /// The cell has a `statetable` group.
     pub has_statetable: bool,
+    /// `LibertyCell::statetable()`: the LAST `statetable` group that has a `table` (each
+    /// `makeStatetable` replaces the one before); `None` without one.
+    pub statetable: Option<Statetable>,
     /// `clock_gating_integrated_cell` is set (to anything): a clock gate.
     pub is_clock_gate: bool,
     /// The cell's FIRST `test_cell` group, read as a cell of its own named `<cell>/test_cell`
@@ -214,6 +217,44 @@ pub struct Cell {
     /// (`TimingArcSet::sense` is the attribute, unknown without one — an inferred sense makes
     /// arcs but is not stored).
     pub arc_set_senses: Vec<Option<String>>,
+    /// Per arc set (parallel to `arc_sets`): what `timingArcSetLess` / `TimingArcSet::equiv`
+    /// compare beyond ports, role and `when` — read for cell equivalence (`equivCellTimingArcSets`).
+    pub arc_set_keys: Vec<ArcSetKey>,
+}
+
+/// An arc set's `sdf_cond`, `sdf_cond_start`, `sdf_cond_end`, `mode (name, value)`, and its arcs'
+/// (from, to) transitions in order.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ArcSetKey {
+    pub sdf_cond: Option<String>,
+    pub sdf_cond_start: Option<String>,
+    pub sdf_cond_end: Option<String>,
+    pub mode: Option<(String, String)>,
+    /// The arcs' edges as the reference's builder makes them: the read arcs', or for
+    /// `min_pulse_width` / `minimum_period` (`makeMinPulseWidthArcs`) one arc per constraint table
+    /// present, rise→fall then fall→rise. `None` where this reader does not know them (the other
+    /// arc-less roles).
+    pub edges: Option<Vec<(usize, usize)>>,
+}
+
+/// The [`ArcSetKey`] of arc set `s`, read from its timing group.
+fn arc_set_key(tg: &Group, s: &ArcSet) -> ArcSetKey {
+    let edges = if !s.arcs.is_empty() || !matches!(s.role, Role::Other | Role::TristateEnable | Role::TristateDisable) {
+        Some(s.arcs.iter().map(|a| (a.from_rf, a.to_rf)).collect())
+    } else if matches!(s.timing_type.as_str(), "min_pulse_width" | "minimum_period") {
+        let mut e = Vec::new();
+        if tg.groups_of("rise_constraint").next().is_some() {
+            e.push((RISE, FALL));
+        }
+        if tg.groups_of("fall_constraint").next().is_some() {
+            e.push((FALL, RISE));
+        }
+        Some(e)
+    } else {
+        None
+    };
+    let mode = tg.complex_attr("mode").filter(|v| v.len() == 2).map(|v| (v[0].text(), v[1].text()));
+    ArcSetKey { sdf_cond: tg.attr_text("sdf_cond"), sdf_cond_start: tg.attr_text("sdf_cond_start"), sdf_cond_end: tg.attr_text("sdf_cond_end"), mode, edges }
 }
 
 /// A `leakage_power` group.
@@ -747,6 +788,7 @@ impl Library {
                             cell.clock_tree_paths.extend(self.read_clock_tree_path(t, tg)?);
                             let sets = self.read_timing(&cell, t, function.as_deref(), tg, &[])?;
                             cell.arc_set_senses.extend(sets.iter().map(|_| tg.attr_text("timing_sense")));
+                            cell.arc_set_keys.extend(sets.iter().map(|s| arc_set_key(tg, s)));
                             cell.arc_sets.extend(sets);
                         }
                     }
@@ -754,6 +796,7 @@ impl Library {
                         let function = cell.ports.iter().find(|p| p.name == t).and_then(|p| p.function.clone());
                         let sets = self.read_timing(&cell, &t, function.as_deref(), tg, std::slice::from_ref(&f))?;
                         cell.arc_set_senses.extend(sets.iter().map(|_| tg.attr_text("timing_sense")));
+                        cell.arc_set_keys.extend(sets.iter().map(|s| arc_set_key(tg, s)));
                         cell.arc_sets.extend(sets);
                     }
                 }
@@ -788,6 +831,13 @@ impl Library {
                 if let Some(k) = cell.arc_sets.iter().position(|a| &a.from == from && a.to == ip.port) {
                     ip.positive_unate = matches!(cell.arc_set_senses[k].as_deref(), Some("positive_unate" | "non_unate"));
                 }
+            }
+        }
+        // Last, as the reader's `readStatetable`: its inputs are looked up among the cell's pins
+        // (and its test cell's), all read by now.
+        for sg in cg.groups_of("statetable") {
+            if let Some(st) = read_statetable(sg, &cell) {
+                cell.statetable = Some(st);
             }
         }
         Ok(cell)
@@ -1396,6 +1446,112 @@ impl Library {
     }
 }
 
+
+/// `StateInputValue` (the reader's `state_input_value_name_map`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateInputValue {
+    Low,
+    High,
+    DontCare,
+    LowHigh,
+    HighLow,
+    Rise,
+    Fall,
+    NotRise,
+    NotFall,
+}
+
+/// `StateInternalValue` (the reader's `state_internal_value_name_map`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateInternalValue {
+    Low,
+    High,
+    Unspecified,
+    LowHigh,
+    HighLow,
+    Unknown,
+    Hold,
+}
+
+/// One `table` row: input values, current and next internal values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatetableRow {
+    pub inputs: Vec<StateInputValue>,
+    pub currents: Vec<StateInternalValue>,
+    pub nexts: Vec<StateInternalValue>,
+}
+
+/// `Statetable`: the input ports found (on the cell, else its test cell), the internal nodes, and
+/// the rows. An internal node that is not a port of the cell is the port the reader makes for it
+/// (`makePort`: direction unknown, not power or ground).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Statetable {
+    pub input_ports: Vec<String>,
+    pub internal_ports: Vec<String>,
+    pub table: Vec<StatetableRow>,
+}
+
+/// `parseTokens(text, delims)`: the non-empty runs between delimiter characters.
+fn parse_tokens<'a>(text: &'a str, delims: &[char]) -> Vec<&'a str> {
+    text.split(|c| delims.contains(&c)).filter(|t| !t.is_empty()).collect()
+}
+
+/// `LibertyReader::readStatetable` for one group: `None` without a `table` attribute. Rows split on
+/// `,`, groups on `:`, values on spaces and tabs; the first malformed row (not 3 groups, or a value
+/// count other than the port count) ends the table, the rows before it kept. An unrecognised input
+/// value reads as don't-care, an unrecognised internal value as unknown. An input port found
+/// neither on the cell nor its test cell is dropped (upstream warns LIB-1298).
+fn read_statetable(g: &Group, cell: &Cell) -> Option<Statetable> {
+    let ws = [' ', '\t'];
+    let input_names: Vec<String> = g.params.first().map(|v| parse_tokens(&v.text(), &ws).into_iter().map(String::from).collect()).unwrap_or_default();
+    let internal_ports: Vec<String> = g.params.get(1).map(|v| parse_tokens(&v.text(), &ws).into_iter().map(String::from).collect()).unwrap_or_default();
+    let table_str = g.attr_text("table")?;
+    let mut table = Vec::new();
+    for row in parse_tokens(&table_str, &[',']) {
+        let groups = parse_tokens(row, &[':']);
+        if groups.len() != 3 {
+            break;
+        }
+        let (inputs, currents, nexts) = (parse_tokens(groups[0], &ws), parse_tokens(groups[1], &ws), parse_tokens(groups[2], &ws));
+        if inputs.len() != input_names.len() || currents.len() != internal_ports.len() || nexts.len() != internal_ports.len() {
+            break;
+        }
+        table.push(StatetableRow { inputs: inputs.iter().map(|t| state_input_value(t)).collect(), currents: currents.iter().map(|t| state_internal_value(t)).collect(), nexts: nexts.iter().map(|t| state_internal_value(t)).collect() });
+    }
+    let found = |n: &str| cell.port(n).is_some() || cell.test_cell.as_ref().is_some_and(|t| t.port(n).is_some());
+    let input_ports = input_names.into_iter().filter(|n| found(n)).collect();
+    Some(Statetable { input_ports, internal_ports, table })
+}
+
+fn state_input_value(t: &str) -> StateInputValue {
+    use StateInputValue::*;
+    match t {
+        "L" => Low,
+        "H" => High,
+        "-" => DontCare,
+        "L/H" => LowHigh,
+        "H/L" => HighLow,
+        "R" => Rise,
+        "F" => Fall,
+        "~R" => NotRise,
+        "~F" => NotFall,
+        _ => DontCare,
+    }
+}
+
+fn state_internal_value(t: &str) -> StateInternalValue {
+    use StateInternalValue::*;
+    match t {
+        "L" => Low,
+        "H" => High,
+        "-" => Unspecified,
+        "L/H" => LowHigh,
+        "H/L" => HighLow,
+        "X" => Unknown,
+        "N" => Hold,
+        _ => Unknown,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1832,5 +1988,36 @@ mod tests {
         let q = c.arc_sets.iter().find(|s| s.to == "Q" && s.from == "D").unwrap();
         assert_eq!(q.role, Role::LatchDtoQ);
     }
+
+    // Rule (LibertyReader::readStatetable): rows split on ',', groups on ':', values on spaces and
+    // tabs; an unknown input value reads as don't-care, an unknown internal value as unknown; a
+    // malformed row ends the table (the rows before it kept); an input that is no port of the cell
+    // or its test cell is dropped; the LAST group with a table is the cell's statetable.
+    #[test]
+    fn statetables_are_read_as_the_reference_reads_them() {
+        let lib = r#"library (t) {
+          cell (cg) { clock_gating_integrated_cell : "latch_posedge";
+            statetable (" CK E ", " IQ ") { table : " L L : - : L , L H : - : H , H - : - : N , L Q : - : X Z , L : L : L " ; }
+            pin (CK) { direction : input; clock_gate_clock_pin : true; }
+            pin (E) { direction : input; clock_gate_enable_pin : true; }
+            pin (GCK) { direction : output; function : "(CK * IQ)"; } }
+          cell (two) { statetable ("A NOPE", "S") { table : "L - : H : L" ; } statetable ("A", "T") { }
+            pin (A) { direction : input; } pin (Y) { direction : output; function : "A"; } } }"#;
+        let l = Library::read(&parse(lib).unwrap()).unwrap();
+        let st = l.cells["cg"].statetable.as_ref().expect("a table");
+        assert_eq!((st.input_ports.clone(), st.internal_ports.clone()), (vec!["CK".to_string(), "E".to_string()], vec!["IQ".to_string()]));
+        use StateInputValue as I;
+        use StateInternalValue as N;
+        // The fourth row has two next values for one node: it and the fifth are dropped.
+        assert_eq!(st.table.len(), 3);
+        assert_eq!(st.table[2], StatetableRow { inputs: vec![I::High, I::DontCare], currents: vec![N::Unspecified], nexts: vec![N::Hold] });
+        let two = l.cells["two"].statetable.as_ref().expect("the group with a table");
+        assert_eq!((two.input_ports.clone(), two.internal_ports.clone()), (vec!["A".to_string()], vec!["S".to_string()]));
+        // An unknown input value ("Q") is don't-care; checked on a row that parses.
+        let q = r#"library (t) { cell (c) { statetable ("A", "S") { table : "Q : Z : H" ; } pin (A) { direction : input; } } }"#;
+        let l = Library::read(&parse(q).unwrap()).unwrap();
+        assert_eq!(l.cells["c"].statetable.as_ref().unwrap().table[0], StatetableRow { inputs: vec![I::DontCare], currents: vec![N::Unknown], nexts: vec![N::High] });
+    }
+
 }
 
