@@ -1,0 +1,26 @@
+# Kani proofs (src/proofs/), started by hand: Actions, kani, Run workflow; or `gh workflow run kani.yml`.
+name: kani
+
+on:
+  workflow_dispatch:
+    inputs:
+      harness:
+        description: Only the proofs whose name contains this (empty for all)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  kani:
+    name: proofs
+    runs-on: ubuntu-${{ vars.VYGES_UBUNTU_VERSION || '24.04' }}
+    timeout-minutes: 60
+    env:
+      KANI_ARGS: --lib   # the proofs are in the library
+    steps:
+      - uses: actions/checkout@v7
+      - uses: vyges-tools/actions/kani@v1.2.0
+        with:
+          harness: ${{ inputs.harness }}

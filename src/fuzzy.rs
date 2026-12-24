@@ -38,6 +38,10 @@ pub fn less_equal(v1: f32, v2: f32) -> bool {
     v1 < v2 || equal(v1, v2)
 }
 
+#[cfg(kani)]
+#[path = "proofs/fuzzy.rs"]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;
